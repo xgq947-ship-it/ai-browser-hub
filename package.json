@@ -1,0 +1,19 @@
+{
+  "name": "@sankaiai/browser-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Per-user shared Google Chrome runtime for SankaiAI desktop apps",
+  "scripts": {
+    "start": "node src/daemon.mjs",
+    "cli": "node src/cli.mjs",
+    "runtime:prepare": "node scripts/prepare-node-runtime.mjs",
+    "payload": "npm run runtime:prepare && node scripts/build-payload.mjs",
+    "smoke:daemon": "node test/daemon-race-smoke.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "npm test && node --check src/daemon.mjs && node --check src/sdk/node.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

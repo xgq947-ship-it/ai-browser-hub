@@ -1,0 +1,187 @@
+import crypto from 'node:crypto'
+import http from 'node:http'
+import { HubError, asHubError } from './errors.mjs'
+import { writeJsonAtomic } from './io.mjs'
+import { HUB_PROTOCOL_VERSION, HUB_VERSION } from './paths.mjs'
+
+const DEFAULT_IDLE_MS = 120_000
+const DEFAULT_LOGIN_IDLE_MS = 30 * 60_000
+
+function json(response, status, body) {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  response.end(`${JSON.stringify(body)}\n`)
+}
+
+async function requestBody(request) {
+  let body = ''
+  for await (const chunk of request) {
+    body += chunk
+    if (body.length > 1024 * 1024) throw new HubError('REQUEST_TOO_LARGE', '请求体过大。')
+  }
+  try {
+    return body ? JSON.parse(body) : {}
+  } catch {
+    throw new HubError('INVALID_JSON', '请求不是有效 JSON。')
+  }
+}
+
+export class HubServer {
+  constructor({
+    paths,
+    chrome,
+    leases,
+    idleMs = Number(process.env.AI_BROWSER_HUB_IDLE_MS) || DEFAULT_IDLE_MS,
+    loginIdleMs = Number(process.env.AI_BROWSER_HUB_LOGIN_IDLE_MS) || DEFAULT_LOGIN_IDLE_MS
+  } = {}) {
+    this.paths = paths
+    this.chrome = chrome
+    this.leases = leases
+    this.idleMs = idleMs
+    this.loginIdleMs = loginIdleMs
+    this.token = crypto.randomBytes(32).toString('base64url')
+    this.instanceId = crypto.randomUUID()
+    this.startedAt = new Date().toISOString()
+    this.server = null
+    this.idleTimer = null
+    this.pruneTimer = null
+  }
+
+  cancelIdleStop() {
+    if (!this.idleTimer) return
+    clearTimeout(this.idleTimer)
+    this.idleTimer = null
+  }
+
+  scheduleIdleStop(delayMs = this.idleMs) {
+    this.cancelIdleStop()
+    if (this.leases.size > 0) return
+    this.idleTimer = setTimeout(async () => {
+      await this.leases.prune()
+      if (this.leases.size === 0) await this.chrome.stop().catch(() => undefined)
+    }, delayMs)
+    this.idleTimer.unref?.()
+  }
+
+  async dispatch(method, params = {}) {
+    await this.leases.prune()
+    if (method === 'hub.hello') {
+      return {
+        name: 'AI Browser Hub',
+        version: HUB_VERSION,
+        protocolVersion: HUB_PROTOCOL_VERSION,
+        instanceId: this.instanceId,
+        pid: process.pid
+      }
+    }
+    if (method === 'hub.shutdown') {
+      if (this.leases.size > 0) {
+        throw new HubError('UPGRADE_BUSY', '其他应用正在使用共享浏览器，稍后再升级。')
+      }
+      setTimeout(() => process.kill(process.pid, 'SIGTERM'), 50).unref?.()
+      return { accepted: true }
+    }
+    if (method === 'browser.acquire') {
+      const lease = await this.leases.acquire(params)
+      this.cancelIdleStop()
+      try {
+        const browser = await this.chrome.ensureBackground(params.url || 'about:blank')
+        return { lease, browser }
+      } catch (error) {
+        await this.leases.release(lease.leaseId)
+        this.scheduleIdleStop()
+        throw error
+      }
+    }
+    if (method === 'browser.heartbeat') {
+      return { lease: await this.leases.heartbeat(params.leaseId) }
+    }
+    if (method === 'browser.release') {
+      const released = await this.leases.release(params.leaseId)
+      this.scheduleIdleStop()
+      return { released }
+    }
+    if (method === 'browser.status') {
+      return {
+        browser: await this.chrome.inspect(),
+        leases: this.leases.list(),
+        idleMs: this.idleMs,
+        loginIdleMs: this.loginIdleMs
+      }
+    }
+    if (method === 'auth.openLogin' || method === 'browser.openLogin') {
+      if (this.leases.size > 0) {
+        throw new HubError('BROWSER_BUSY', '其他应用正在使用共享浏览器，请稍后再打开登录窗口。')
+      }
+      const url = String(params.url || 'https://gemini.google.com/app')
+      const browser = await this.chrome.openLogin(url)
+      this.scheduleIdleStop(this.loginIdleMs)
+      return { browser }
+    }
+    throw new HubError('METHOD_NOT_FOUND', `不支持的方法：${method}`)
+  }
+
+  async handle(request, response) {
+    if (request.method === 'GET' && request.url === '/health') {
+      return json(response, 200, {
+        ok: true,
+        name: 'AI Browser Hub',
+        version: HUB_VERSION,
+        protocolVersion: HUB_PROTOCOL_VERSION,
+        instanceId: this.instanceId,
+        pid: process.pid
+      })
+    }
+    if (request.method !== 'POST' || request.url !== '/rpc') return json(response, 404, { ok: false })
+    if (request.headers.authorization !== `Bearer ${this.token}`) {
+      return json(response, 401, { ok: false, error: { code: 'UNAUTHORIZED', message: '无权访问 AI Browser Hub。' } })
+    }
+    try {
+      const body = await requestBody(request)
+      const result = await this.dispatch(String(body.method || ''), body.params || {})
+      return json(response, 200, { ok: true, result })
+    } catch (error) {
+      const normalized = asHubError(error)
+      return json(response, 200, {
+        ok: false,
+        error: { code: normalized.code, message: normalized.message, details: normalized.details }
+      })
+    }
+  }
+
+  async start() {
+    await this.leases.load()
+    this.server = http.createServer((request, response) => void this.handle(request, response))
+    await new Promise((resolve, reject) => {
+      this.server.once('error', reject)
+      this.server.listen(0, '127.0.0.1', resolve)
+    })
+    const address = this.server.address()
+    const state = {
+      name: 'AI Browser Hub',
+      version: HUB_VERSION,
+      protocolVersion: HUB_PROTOCOL_VERSION,
+      instanceId: this.instanceId,
+      pid: process.pid,
+      port: address.port,
+      token: this.token,
+      startedAt: this.startedAt
+    }
+    await writeJsonAtomic(this.paths.statePath, state)
+    this.pruneTimer = setInterval(async () => {
+      const pruned = await this.leases.prune()
+      if (pruned > 0) this.scheduleIdleStop()
+    }, 15_000)
+    this.pruneTimer.unref?.()
+    const browser = await this.chrome.inspect().catch(() => ({ mode: null }))
+    this.scheduleIdleStop(browser.mode === 'login' ? this.loginIdleMs : this.idleMs)
+    return state
+  }
+
+  async close() {
+    this.cancelIdleStop()
+    if (this.pruneTimer) clearInterval(this.pruneTimer)
+    if (!this.server) return
+    await new Promise(resolve => this.server.close(resolve))
+    this.server = null
+  }
+}

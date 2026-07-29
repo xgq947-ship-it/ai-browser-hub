@@ -1,0 +1,6 @@
+.DS_Store
+dist/
+runtime/
+*.log
+__pycache__/
+*.pyc
