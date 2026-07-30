@@ -51,6 +51,6 @@ npm run payload
 npm run smoke:daemon
 ```
 
-版本标签 `v*` 由 GitHub Actions 在 macOS arm64/x64 与 Windows x64 上构建载荷，并发布 ZIP 与 SHA-256。载荷包含固定 Node.js 运行时及其许可证。业务 App 的 CI 固定 Hub 版本并把对应载荷放进安装包，不在用户电脑上临时下载。
+版本标签 `v*` 由 GitHub Actions 在 macOS arm64/x64 与 Windows x64 上构建载荷，并发布 ZIP 与 SHA-256。Release 还包含 `AI-Browser-Hub-<tag>-release.json` 机器可读清单，业务 App 的自动同步工作流把其中的精确版本与 SHA-256 写入自身锁文件。载荷包含固定 Node.js 运行时及其许可证；安装包仍按锁文件构建，不在用户电脑上临时下载，也不直接依赖会变化的 `latest`。
 
 共享 Profile 不从旧项目目录自动复制 Cookie。首次迁移需要用户在新共享 Profile 登录一次；旧 Profile 原样保留，便于回退。

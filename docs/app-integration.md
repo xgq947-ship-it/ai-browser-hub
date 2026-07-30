@@ -9,7 +9,9 @@
 ## 必做步骤
 
 1. 为 App 分配永久且唯一的反向域名 `appId`，例如 `com.example.videoapp`。
-2. CI 从 Hub 的固定 Release 下载当前平台载荷，并打进业务 App 的 resources。
+2. CI 从 Hub 的固定 Release 下载当前平台载荷，并打进业务 App 的 resources。业务 App 应把
+   Release 中的机器可读清单同步为仓库内单一锁文件，按其中的精确版本和 SHA-256 构建；
+   不要在构建时直接使用会变化的 `latest`。
 3. 桌面主进程启动业务后端前调用 `ensureHub(payloadDir)`；不要让 Python/页面层负责安装 Hub。
 4. 每次浏览器任务调用 `browser.acquire`，使用唯一 `taskId` 和稳定 `pageKey`；创建或选定明确属于本 App 的页面后调用 `page.register`；每 25 秒心跳，`finally` 中释放。
 5. 只在用户主动点击登录时调用 `auth.openLogin`。后台任务必须使用 Hub 返回的无头 CDP。
