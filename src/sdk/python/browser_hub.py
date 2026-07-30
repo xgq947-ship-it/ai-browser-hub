@@ -92,15 +92,18 @@ class BrowserHubClient:
         })
         lease = result.get("lease") if isinstance(result, dict) else {}
         browser = result.get("browser") if isinstance(result, dict) else {}
+        page = result.get("page") if isinstance(result, dict) else None
         lease_id = str(lease.get("leaseId") or "")
         endpoint = str(browser.get("cdpEndpoint") or "")
         if not lease_id or not endpoint:
             raise BrowserHubError("HUB_RESPONSE_INVALID", "共享浏览器没有返回有效租约。")
+        reusable = str(page.get("targetId")) if isinstance(page, dict) and page.get("targetId") else None
         return BrowserLease(
             client=self,
             lease_id=lease_id,
             cdp_endpoint=endpoint,
             browser_pid=int(browser["pid"]) if browser.get("pid") else None,
+            reusable_target_id=reusable,
         ).start()
 
     def status(self) -> dict[str, Any]:
@@ -114,10 +117,14 @@ class BrowserHubClient:
 
 @dataclass
 class BrowserLease:
+    """`reusable_target_id` 非空时附着到该托管标签，再调用 register_page 确认归属；
+    另开新标签会让 Hub 回收保温页，标签数就不再稳定。"""
+
     client: BrowserHubClient
     lease_id: str
     cdp_endpoint: str
     browser_pid: int | None
+    reusable_target_id: str | None = None
     _stop: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _thread: threading.Thread | None = field(default=None, init=False, repr=False)
     _released: bool = field(default=False, init=False, repr=False)

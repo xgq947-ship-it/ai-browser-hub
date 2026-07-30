@@ -123,6 +123,73 @@ test('hard page limit only closes the newly registered managed target', async ()
   assert.deepEqual(chrome.closed, ['target-three'])
 })
 
+test('reusable managed page is reported to the next task but never leaked through status', async () => {
+  let now = 2_000
+  const chrome = new FakeChrome()
+  chrome.targets.add('target-gemini')
+  const registry = new PageRegistry({ chrome, warmMs: 30_000, now: () => now, ...manualTimers() })
+
+  await registry.register(lease(1), { targetId: 'target-gemini' })
+  await registry.releaseLease('lease-1')
+  now += 5_000
+
+  const claimed = await registry.claimLease(lease(2))
+  assert.equal(claimed.targetId, 'target-gemini')
+  assert.equal(claimed.useCount, 2)
+  assert.deepEqual(chrome.closed, [])
+  assert.equal(JSON.stringify(registry.status()).includes('target-gemini'), false)
+})
+
+test('page past its age budget is retired before the next task runs on it', async () => {
+  let now = 0
+  const chrome = new FakeChrome()
+  chrome.targets.add('target-stale')
+  const registry = new PageRegistry({ chrome, maxAgeMs: 1_000, now: () => now, ...manualTimers() })
+
+  await registry.register(lease(1), { targetId: 'target-stale' })
+  await registry.releaseLease('lease-1')
+  now = 1_001
+
+  assert.equal(await registry.claimLease(lease(2)), null)
+  assert.deepEqual(chrome.closed, ['target-stale'])
+  assert.equal(registry.status().registered, 0)
+})
+
+test('page limit evicts the least recently used warm page instead of every app cache', async () => {
+  let now = 0
+  const chrome = new FakeChrome()
+  const registry = new PageRegistry({ chrome, maxPages: 3, now: () => now, ...manualTimers() })
+  const otherApp = index => ({
+    leaseId: `other-${index}`,
+    appId: 'com.reverseprompt.desktop',
+    provider: 'playwright',
+    pageKey: `check-login-${index}`
+  })
+
+  for (const index of [1, 2, 3]) {
+    now += 1_000
+    await registry.register(otherApp(index), { targetId: `target-other-${index}` })
+    await registry.releaseLease(`other-${index}`)
+  }
+  await registry.register(lease(9, 'ai-video-canvas:new-page'), { targetId: 'target-mine' })
+
+  assert.deepEqual(chrome.closed, ['target-other-1'])
+  assert.equal(registry.status().registered, 3)
+  assert.equal(registry.status().warm, 2)
+})
+
+test('managed pages are closed before the daemon hands a live browser to its successor', async () => {
+  const chrome = new FakeChrome()
+  const registry = new PageRegistry({ chrome, warmMs: 30_000, ...manualTimers() })
+
+  await registry.register(lease(1), { targetId: 'target-warm' })
+  await registry.releaseLease('lease-1')
+  await registry.dispose()
+
+  assert.deepEqual(chrome.closed, ['target-warm'])
+  assert.equal(registry.status().registered, 0)
+})
+
 test('unregistered manual pages are never inspected or closed', async () => {
   const chrome = new FakeChrome()
   chrome.targets.add('manual-user-page')

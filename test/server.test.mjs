@@ -84,3 +84,27 @@ test('registered page is retained briefly, reported without URLs, then closed at
   assert.equal(released.pageLifecycle.registered, 0)
   assert.deepEqual(chrome.closedTargets, ['target-gemini'])
 })
+
+test('a fresh task process is told which managed page to attach to', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'hub-reuse-'))
+  const paths = resolveHubPaths({ env: { AI_BROWSER_HUB_HOME: home } })
+  const chrome = new FakeChrome()
+  const leases = new LeaseManager(paths.leasesDir)
+  const pages = new PageRegistry({ chrome, warmMs: 60_000 })
+  const server = new HubServer({ paths, chrome, leases, pages, idleMs: 10_000 })
+  await server.start()
+  t.after(() => server.close())
+
+  const task = { appId: 'ai-video-canvas', provider: 'gemini-web', pageKey: 'gemini:main' }
+  const first = await server.dispatch('browser.acquire', { ...task, taskId: 'shot-1' })
+  assert.equal(first.page, null, 'the first task has nothing to reuse')
+  await server.dispatch('page.register', { leaseId: first.lease.leaseId, targetId: 'target-gemini' })
+  await server.dispatch('browser.release', { leaseId: first.lease.leaseId })
+
+  const second = await server.dispatch('browser.acquire', { ...task, taskId: 'shot-2' })
+  assert.equal(second.page.targetId, 'target-gemini')
+  await server.dispatch('page.register', { leaseId: second.lease.leaseId, targetId: 'target-gemini' })
+  assert.deepEqual(chrome.closedTargets, [], 'reuse must not rebuild the warm page')
+  assert.equal((await server.dispatch('browser.status')).pageLifecycle.registered, 1)
+  await server.dispatch('browser.release', { leaseId: second.lease.leaseId })
+})

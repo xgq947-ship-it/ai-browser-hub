@@ -31,9 +31,10 @@ const result = await withBrowserLease(hub, {
   taskId: crypto.randomUUID(),
   provider: 'gemini',
   pageKey: 'gemini:main'
-}, async browser => {
+}, async (browser, lease, page) => {
   // browser.cdpEndpoint 只在当前租约内有效。
-  return runAutomation(browser.cdpEndpoint)
+  // page 非空表示可复用的托管标签：附着 page.targetId，而不是另开一个。
+  return runAutomation(browser.cdpEndpoint, page?.targetId)
 })
 ```
 
@@ -41,7 +42,7 @@ const result = await withBrowserLease(hub, {
 
 应用必须每 25 秒心跳，并在任务完成后释放租约。SDK 的 `withBrowserLease` 已包含这两步。受信任客户端可用 `page.register` 把自己明确创建的 CDP target 绑定到租约；Hub 只在任务边界管理这些已注册页面，绝不扫描或关闭未注册的用户页面。
 
-注册页面在任务后保温 30 秒，便于连续生成复用；同一页面累计 50 次任务或存活两小时后会在任务边界重建。注册页默认最多 12 个。最后一个租约释放 60 秒后关闭 Chrome，小型 Hub 守护进程保留以便下次快速接入。页面治理由 acquire/register/release 事件和单次到期定时器触发，不运行周期性标签巡检，也不创建监控标签。
+注册页面在任务后保温 30 秒，便于连续生成复用：`browser.acquire` 会在响应的 `page` 字段里给出本 App 该 `pageKey` 的可复用 `targetId`，客户端附着它而不是另开标签 —— 每个任务一个进程的 App 只能靠这个字段找回上一次的标签。同一页面累计 50 次任务或存活两小时后在领取边界回收，任务不会跑在正要重建的那一页上。注册页默认最多 12 个，达到上限时按「已到期优先、其次最久未用」淘汰所需的最少数量，不牵连其他 App 的保温页。守护进程退出前会关掉自己仍持有的已释放托管页。最后一个租约释放 60 秒后关闭 Chrome，小型 Hub 守护进程保留以便下次快速接入。页面治理由 acquire/register/release 事件和单次到期定时器触发，不运行周期性标签巡检，也不创建监控标签。
 
 ## 开发与发布
 

@@ -5,6 +5,7 @@ const DEFAULT_MAX_PAGES = 12
 const DEFAULT_MAX_USES = 50
 const DEFAULT_MAX_AGE_MS = 2 * 60 * 60_000
 const CLOSE_RETRY_MS = 5_000
+const DISPOSE_BUDGET_MS = 3_000
 
 function positiveInteger(value, fallback) {
   const parsed = Number(value)
@@ -25,6 +26,7 @@ function scopeKey(lease) {
   return appId && pageKey ? `${appId}\u0000${pageKey}` : null
 }
 
+/** Shape reported by `browser.status`, which every authenticated app can read: never includes targetId. */
 function publicRecord(record, now = Date.now()) {
   return {
     appId: record.appId,
@@ -82,15 +84,17 @@ export class PageRegistry {
     return [...this.records.values()].find(record => record.scopeKey === key) || null
   }
 
+  expired(record, now = this.now()) {
+    return record.useCount >= this.maxUses || now - record.createdAt >= this.maxAgeMs
+  }
+
   addLease(record, lease) {
     if (record.leaseIds.has(lease.leaseId)) return
     record.leaseIds.add(lease.leaseId)
     record.useCount += 1
     record.lastUsedAt = this.now()
     record.warmUntil = null
-    if (record.useCount >= this.maxUses || this.now() - record.createdAt >= this.maxAgeMs) {
-      record.retireOnRelease = true
-    }
+    if (this.expired(record)) record.retireOnRelease = true
   }
 
   async closeRecord(record) {
@@ -122,13 +126,28 @@ export class PageRegistry {
     this.timer?.unref?.()
   }
 
+  /**
+   * Attach a fresh lease to the page already managed for its appId + pageKey.
+   *
+   * A page that has hit its use or age budget is retired here, before the task
+   * starts, so the work never runs on the very page that was due for rebuild.
+   * The returned targetId lets a client that has no memory of previous tasks
+   * (each task is its own process) attach to the warm page instead of opening a
+   * replacement; it is deliberately absent from `publicRecord`.
+   */
   async claimLease(lease) {
     return this.serialize(async () => {
       const record = this.findByScope(scopeKey(lease))
       if (!record) return null
+      if (record.leaseIds.size === 0 && this.expired(record)) {
+        record.retireOnRelease = true
+        await this.closeRecord(record)
+        this.schedule()
+        return null
+      }
       this.addLease(record, lease)
       this.schedule()
-      return publicRecord(record, this.now())
+      return { ...publicRecord(record, this.now()), targetId: record.targetId }
     })
   }
 
@@ -164,7 +183,7 @@ export class PageRegistry {
       }
 
       if (this.records.size >= this.maxPages) {
-        await this.closeReleased({ force: true })
+        await this.evictWarm(this.records.size - this.maxPages + 1)
       }
       if (this.records.size >= this.maxPages) {
         await this.chrome.closePageTarget(id).catch(() => false)
@@ -205,11 +224,34 @@ export class PageRegistry {
     })
   }
 
+  /**
+   * Free room for one more managed page by closing the least useful warm pages
+   * only. Pages already due for retirement go first, then the least recently
+   * used; another app's fresh warm page is never collateral for this app's miss.
+   */
+  async evictWarm(count) {
+    const now = this.now()
+    const candidates = [...this.records.values()]
+      .filter(record => record.leaseIds.size === 0)
+      .sort((left, right) => {
+        const leftDue = left.retireOnRelease || this.expired(left, now) ? 0 : 1
+        const rightDue = right.retireOnRelease || this.expired(right, now) ? 0 : 1
+        return leftDue - rightDue || left.lastUsedAt - right.lastUsedAt
+      })
+    let evicted = 0
+    for (const record of candidates) {
+      if (evicted >= count) break
+      if (await this.closeRecord(record)) evicted += 1
+    }
+    return evicted
+  }
+
   async closeReleased({ force = false } = {}) {
     const now = this.now()
     for (const record of [...this.records.values()]) {
       if (record.leaseIds.size > 0) continue
-      if (force || record.retireOnRelease || record.warmUntil <= now) await this.closeRecord(record)
+      const due = Number.isFinite(record.warmUntil) && record.warmUntil <= now
+      if (force || record.retireOnRelease || due) await this.closeRecord(record)
     }
   }
 
@@ -226,7 +268,20 @@ export class PageRegistry {
     this.records.clear()
   }
 
-  dispose() {
+  /**
+   * Last chance to tidy up before the daemon exits. Chrome outlives an upgrade
+   * restart, and the successor Hub starts with an empty registry, so managed
+   * pages left open here would become orphan tabs nobody owns. Bounded so a
+   * wedged Chrome cannot hold up shutdown.
+   */
+  async dispose() {
+    await Promise.race([
+      this.serialize(() => this.closeReleased({ force: true })).catch(() => undefined),
+      new Promise(resolve => {
+        const timer = this.setTimer(resolve, DISPOSE_BUDGET_MS)
+        timer?.unref?.()
+      })
+    ])
     this.reset()
   }
 

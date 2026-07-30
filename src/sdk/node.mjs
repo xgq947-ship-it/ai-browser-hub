@@ -258,13 +258,19 @@ export class HubClient {
   openLogin(url) { return this.rpc('auth.openLogin', { url }) }
 }
 
+/**
+ * `operation` receives the reusable managed page as its third argument: when it
+ * is not null, attach to `page.targetId` instead of opening a new tab, then
+ * confirm ownership with `registerPage`. Opening a replacement instead makes the
+ * Hub retire the warm page, so reuse is what keeps tab count flat.
+ */
 export async function withBrowserLease(client, params, operation) {
   const acquired = await client.acquire(params)
   const leaseId = acquired.lease.leaseId
   const interval = setInterval(() => void client.heartbeat(leaseId).catch(() => undefined), 25_000)
   interval.unref?.()
   try {
-    return await operation(acquired.browser, acquired.lease)
+    return await operation(acquired.browser, acquired.lease, acquired.page || null)
   } finally {
     clearInterval(interval)
     await client.release(leaseId).catch(() => undefined)

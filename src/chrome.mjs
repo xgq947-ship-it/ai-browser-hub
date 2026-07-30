@@ -130,6 +130,18 @@ function validTargetId(value) {
   return /^[a-zA-Z0-9_-]{4,128}$/.test(normalized) ? normalized : null
 }
 
+/** true/false once the endpoint answered; null when it could not be reached at all. */
+async function closeTargetOnce(endpoint, id) {
+  try {
+    const response = await fetch(`${endpoint}/json/close/${encodeURIComponent(id)}`, {
+      signal: AbortSignal.timeout(1_500)
+    })
+    return response.ok || response.status === 404
+  } catch {
+    return null
+  }
+}
+
 async function endpointFromActivePort(profileDir) {
   const content = await readFile(path.join(profileDir, 'DevToolsActivePort'), 'utf8')
   const [portText] = content.trim().split(/\r?\n/)
@@ -201,6 +213,9 @@ export class ChromeManager {
     this.endpoint = null
     this.loginUrl = null
     this.operation = Promise.resolve()
+    // Bumped on every real background launch so callers can tell a reused
+    // browser from a replacement without paying for another process scan.
+    this.generation = 0
   }
 
   serialize(task) {
@@ -216,14 +231,14 @@ export class ChromeManager {
       this.pid = null
       this.endpoint = null
       this.loginUrl = null
-      return { running: false, mode: null, pid: null, cdpEndpoint: null }
+      return { running: false, mode: null, pid: null, cdpEndpoint: null, generation: this.generation }
     }
     const automated = /--remote-debugging-port(?:=|\s)/.test(instance.command)
     const endpoint = automated ? await endpointFromActivePort(this.profileDir).catch(() => null) : null
     this.mode = automated ? 'background' : 'login'
     this.pid = instance.pid
     this.endpoint = endpoint && await endpointReady(endpoint) ? endpoint : null
-    return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: this.endpoint }
+    return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: this.endpoint, generation: this.generation }
   }
 
   async ensureBackground(initialUrl = 'about:blank') {
@@ -258,7 +273,8 @@ export class ChromeManager {
       this.endpoint = await waitForEndpoint(this.profileDir)
       this.mode = 'background'
       this.loginUrl = null
-      return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: this.endpoint }
+      this.generation += 1
+      return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: this.endpoint, generation: this.generation }
     })
   }
 
@@ -294,7 +310,7 @@ export class ChromeManager {
       this.loginUrl = url
       await sleep(300)
       activateProcess(this.pid, this.platform)
-      return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: null }
+      return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: null, generation: this.generation }
     })
   }
 
@@ -302,16 +318,15 @@ export class ChromeManager {
     const id = validTargetId(value)
     if (!id) throw new HubError('INVALID_PARAMS', '无效的 Chrome targetId。')
     return this.serialize(async () => {
+      // The known endpoint answers the common case; a full inspect() costs a
+      // synchronous process scan that would block the whole daemon per page.
+      if (this.mode === 'background' && this.endpoint) {
+        const closed = await closeTargetOnce(this.endpoint, id)
+        if (closed !== null) return closed
+      }
       const status = await this.inspect()
       if (status.mode !== 'background' || !status.cdpEndpoint) return true
-      try {
-        const response = await fetch(`${status.cdpEndpoint}/json/close/${encodeURIComponent(id)}`, {
-          signal: AbortSignal.timeout(1_500)
-        })
-        return response.ok || response.status === 404
-      } catch {
-        return false
-      }
+      return await closeTargetOnce(status.cdpEndpoint, id) === true
     })
   }
 

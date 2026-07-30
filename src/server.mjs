@@ -13,6 +13,16 @@ function json(response, status, body) {
   response.end(`${JSON.stringify(body)}\n`)
 }
 
+/**
+ * Identity of the background browser the page registry is bound to. A launch
+ * generation distinguishes a reused browser from a replacement; managers that
+ * do not report one fall back to the pid.
+ */
+function browserIdentity(browser) {
+  if (!browser || browser.mode !== 'background') return null
+  return `${Number.isInteger(browser.generation) ? browser.generation : 'pid'}\u0000${browser.pid ?? ''}`
+}
+
 async function requestBody(request) {
   let body = ''
   for await (const chunk of request) {
@@ -47,7 +57,14 @@ export class HubServer {
     this.server = null
     this.idleTimer = null
     this.pruneTimer = null
+    this.browserIdentity = null
     this.removeLeaseListener = this.leases.onRelease(lease => this.pages.releaseLease(lease.leaseId))
+  }
+
+  bindPagesToBrowser(browser) {
+    const identity = browserIdentity(browser)
+    if (identity === null || identity !== this.browserIdentity) this.pages.reset()
+    this.browserIdentity = identity
   }
 
   cancelIdleStop() {
@@ -64,6 +81,7 @@ export class HubServer {
       if (this.leases.size === 0) {
         await this.chrome.stop().catch(() => undefined)
         this.pages.reset()
+        this.browserIdentity = null
       }
     }, delayMs)
     this.idleTimer.unref?.()
@@ -91,11 +109,16 @@ export class HubServer {
       const lease = await this.leases.acquire(params)
       this.cancelIdleStop()
       try {
-        const previous = await this.chrome.inspect()
         const browser = await this.chrome.ensureBackground(params.url || 'about:blank')
-        if (previous.pid !== browser.pid || previous.mode !== 'background') this.pages.reset()
-        await this.pages.claimLease(lease)
-        return { lease, browser }
+        this.bindPagesToBrowser(browser)
+        const reusable = await this.pages.claimLease(lease)
+        return {
+          lease,
+          browser,
+          page: reusable
+            ? { targetId: reusable.targetId, useCount: reusable.useCount, ageMs: reusable.ageMs }
+            : null
+        }
       } catch (error) {
         await this.leases.release(lease.leaseId)
         this.scheduleIdleStop()
@@ -131,6 +154,7 @@ export class HubServer {
       const url = String(params.url || 'https://gemini.google.com/app')
       const browser = await this.chrome.openLogin(url)
       this.pages.reset()
+      this.browserIdentity = null
       this.scheduleIdleStop(this.loginIdleMs)
       return { browser }
     }
@@ -197,9 +221,12 @@ export class HubServer {
   async close() {
     this.cancelIdleStop()
     if (this.pruneTimer) clearInterval(this.pruneTimer)
-    this.pages.dispose()
     this.removeLeaseListener?.()
+    // Managed pages go first: Chrome survives an upgrade restart, and only this
+    // instance still knows which tabs it owns.
+    await this.pages.dispose().catch(() => undefined)
     if (!this.server) return
+    this.server.closeIdleConnections?.()
     await new Promise(resolve => this.server.close(resolve))
     this.server = null
   }
