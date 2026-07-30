@@ -2,7 +2,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 export const HUB_PROTOCOL_VERSION = '1.0.0'
-export const HUB_VERSION = '0.1.2'
+export const HUB_VERSION = '0.1.3'
 
 export function resolveHubHome({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
   const override = String(env.AI_BROWSER_HUB_HOME || '').trim()

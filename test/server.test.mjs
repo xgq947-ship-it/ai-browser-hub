@@ -6,6 +6,7 @@ import test from 'node:test'
 import { LeaseManager } from '../src/leases.mjs'
 import { PageRegistry } from '../src/page-registry.mjs'
 import { resolveHubPaths } from '../src/paths.mjs'
+import { HubClient } from '../src/sdk/node.mjs'
 import { HubServer } from '../src/server.mjs'
 
 class FakeChrome {
@@ -107,4 +108,93 @@ test('a fresh task process is told which managed page to attach to', async t => 
   assert.deepEqual(chrome.closedTargets, [], 'reuse must not rebuild the warm page')
   assert.equal((await server.dispatch('browser.status')).pageLifecycle.registered, 1)
   await server.dispatch('browser.release', { leaseId: second.lease.leaseId })
+})
+
+test('same pageKey acquisitions are admitted in FIFO order', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'hub-page-queue-'))
+  const paths = resolveHubPaths({ env: { AI_BROWSER_HUB_HOME: home } })
+  const chrome = new FakeChrome()
+  const leases = new LeaseManager(paths.leasesDir)
+  const pages = new PageRegistry({ chrome, warmMs: 60_000 })
+  const server = new HubServer({ paths, chrome, leases, pages, idleMs: 10_000 })
+  await server.start()
+  t.after(() => server.close())
+
+  const task = { appId: 'ai-video-canvas', provider: 'gemini-web', pageKey: 'gemini:main' }
+  const first = await server.dispatch('browser.acquire', { ...task, taskId: 'shot-1' })
+  await server.dispatch('page.register', { leaseId: first.lease.leaseId, targetId: 'target-gemini' })
+  const second = await server.dispatch('browser.acquire', { ...task, taskId: 'shot-2' })
+  const third = await server.dispatch('browser.acquire', { ...task, taskId: 'shot-3' })
+
+  assert.deepEqual(second.pageClaim, { granted: false, position: 1 })
+  assert.deepEqual(third.pageClaim, { granted: false, position: 2 })
+  assert.equal((await server.dispatch('browser.status')).pageLifecycle.waiting, 2)
+
+  const secondTurn = server.dispatch('page.claim', { leaseId: second.lease.leaseId, waitMs: 25_000 })
+  const thirdTurn = server.dispatch('page.claim', { leaseId: third.lease.leaseId, waitMs: 25_000 })
+  await server.dispatch('browser.release', { leaseId: first.lease.leaseId })
+  assert.equal((await secondTurn).page.targetId, 'target-gemini')
+  assert.equal((await server.dispatch('browser.status')).pageLifecycle.waiting, 1)
+
+  await server.dispatch('browser.release', { leaseId: second.lease.leaseId })
+  assert.equal((await thirdTurn).page.targetId, 'target-gemini')
+  await server.dispatch('browser.release', { leaseId: third.lease.leaseId })
+  assert.equal((await server.dispatch('browser.status')).pageLifecycle.handovers, 2)
+  assert.deepEqual(chrome.closedTargets, [])
+})
+
+test('Node SDK waits for its FIFO turn before returning a busy page', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'hub-sdk-queue-'))
+  const paths = resolveHubPaths({ env: { AI_BROWSER_HUB_HOME: home } })
+  const chrome = new FakeChrome()
+  const leases = new LeaseManager(paths.leasesDir)
+  const pages = new PageRegistry({ chrome, warmMs: 60_000 })
+  const server = new HubServer({ paths, chrome, leases, pages, idleMs: 10_000 })
+  const state = await server.start()
+  t.after(() => server.close())
+  const client = new HubClient(state)
+  const task = { appId: 'ai-video-canvas', provider: 'gemini-web', pageKey: 'gemini:main' }
+
+  const first = await client.acquire({ ...task, taskId: 'shot-1' })
+  await client.registerPage(first.lease.leaseId, 'target-gemini')
+  let secondReturned = false
+  const secondPromise = client.acquire({ ...task, taskId: 'shot-2' }).then(result => {
+    secondReturned = true
+    return result
+  })
+
+  let waiting = 0
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    waiting = (await client.status()).pageLifecycle.waiting
+    if (waiting === 1) break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(waiting, 1)
+  assert.equal(secondReturned, false)
+  await client.release(first.lease.leaseId)
+
+  const second = await secondPromise
+  assert.equal(second.page.targetId, 'target-gemini')
+  assert.equal(second.pageClaim.granted, true)
+  await client.release(second.lease.leaseId)
+})
+
+test('releasing a queued lease cancels its pending page claim', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'hub-queue-cancel-'))
+  const paths = resolveHubPaths({ env: { AI_BROWSER_HUB_HOME: home } })
+  const chrome = new FakeChrome()
+  const leases = new LeaseManager(paths.leasesDir)
+  const server = new HubServer({ paths, chrome, leases, idleMs: 10_000 })
+  await server.start()
+  t.after(() => server.close())
+  const task = { appId: 'ai-video-canvas', provider: 'gemini-web', pageKey: 'gemini:main' }
+
+  const first = await server.dispatch('browser.acquire', { ...task, taskId: 'shot-1' })
+  const second = await server.dispatch('browser.acquire', { ...task, taskId: 'shot-2' })
+  const waiting = server.dispatch('page.claim', { leaseId: second.lease.leaseId, waitMs: 25_000 })
+  await server.dispatch('browser.release', { leaseId: second.lease.leaseId })
+
+  await assert.rejects(waiting, error => error.code === 'LEASE_NOT_FOUND')
+  assert.equal((await server.dispatch('browser.status')).pageLifecycle.waiting, 0)
+  await server.dispatch('browser.release', { leaseId: first.lease.leaseId })
 })

@@ -250,9 +250,37 @@ export class HubClient {
   }
 
   hello() { return this.rpc('hub.hello') }
-  acquire(params) { return this.rpc('browser.acquire', { ...params, clientPid: process.pid }) }
+  async acquire(params) {
+    const acquired = await this.rpc('browser.acquire', { ...params, clientPid: process.pid })
+    if (acquired?.pageClaim?.granted !== false) return acquired
+
+    const leaseId = acquired?.lease?.leaseId
+    if (!leaseId) throw new Error('AI Browser Hub 没有返回有效租约。')
+    try {
+      while (true) {
+        const claimed = await this.claimPage(leaseId)
+        if (claimed?.released) {
+          const error = new Error('浏览器租约在页面排队期间失效，请重新获取。')
+          error.code = 'LEASE_NOT_FOUND'
+          throw error
+        }
+        if (claimed?.granted) {
+          return {
+            ...acquired,
+            page: claimed.page || null,
+            pageClaim: { granted: true, position: 0 }
+          }
+        }
+        await this.heartbeat(leaseId)
+      }
+    } catch (error) {
+      await this.release(leaseId).catch(() => undefined)
+      throw error
+    }
+  }
   heartbeat(leaseId) { return this.rpc('browser.heartbeat', { leaseId }) }
   release(leaseId) { return this.rpc('browser.release', { leaseId }) }
+  claimPage(leaseId, waitMs = 20_000) { return this.rpc('page.claim', { leaseId, waitMs }) }
   registerPage(leaseId, targetId) { return this.rpc('page.register', { leaseId, targetId }) }
   status() { return this.rpc('browser.status') }
   openLogin(url) { return this.rpc('auth.openLogin', { url }) }

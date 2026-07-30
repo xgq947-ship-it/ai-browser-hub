@@ -90,6 +90,32 @@ class BrowserHubClient:
             "url": url,
             "ttlMs": ttl_ms,
         })
+        queued_lease_id = ""
+        try:
+            while (
+                isinstance(result, dict)
+                and isinstance(result.get("pageClaim"), dict)
+                and result["pageClaim"].get("granted") is False
+            ):
+                lease = result.get("lease") if isinstance(result.get("lease"), dict) else {}
+                queued_lease_id = str(lease.get("leaseId") or "")
+                if not queued_lease_id:
+                    raise BrowserHubError("HUB_RESPONSE_INVALID", "共享浏览器没有返回有效租约。")
+                claimed = self.rpc("page.claim", {"leaseId": queued_lease_id, "waitMs": 20_000})
+                if isinstance(claimed, dict) and claimed.get("released"):
+                    raise BrowserHubError("LEASE_NOT_FOUND", "浏览器租约在页面排队期间失效，请重新获取。")
+                if isinstance(claimed, dict) and claimed.get("granted"):
+                    result["page"] = claimed.get("page")
+                    result["pageClaim"] = {"granted": True, "position": 0}
+                    break
+                self.rpc("browser.heartbeat", {"leaseId": queued_lease_id})
+        except BrowserHubError:
+            if queued_lease_id:
+                try:
+                    self.rpc("browser.release", {"leaseId": queued_lease_id})
+                except BrowserHubError:
+                    pass
+            raise
         lease = result.get("lease") if isinstance(result, dict) else {}
         browser = result.get("browser") if isinstance(result, dict) else {}
         page = result.get("page") if isinstance(result, dict) else None

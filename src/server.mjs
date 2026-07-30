@@ -111,12 +111,13 @@ export class HubServer {
       try {
         const browser = await this.chrome.ensureBackground(params.url || 'about:blank')
         this.bindPagesToBrowser(browser)
-        const reusable = await this.pages.claimLease(lease)
+        const claimed = await this.pages.claimLease(lease)
         return {
           lease,
           browser,
-          page: reusable?.targetId
-            ? { targetId: reusable.targetId, useCount: reusable.useCount, ageMs: reusable.ageMs }
+          page: claimed?.page || null,
+          pageClaim: claimed
+            ? { granted: !claimed.busy, position: claimed.position || 0 }
             : null
         }
       } catch (error) {
@@ -137,6 +138,15 @@ export class HubServer {
       const lease = this.leases.get(params.leaseId)
       if (!lease) throw new HubError('LEASE_NOT_FOUND', '浏览器租约已失效，请重新获取。')
       return this.pages.register(lease, params)
+    }
+    if (method === 'page.claim') {
+      const lease = this.leases.get(params.leaseId)
+      if (!lease) throw new HubError('LEASE_NOT_FOUND', '浏览器租约已失效，请重新获取。')
+      const claimed = await this.pages.claimPage(lease, params)
+      if (!this.leases.get(lease.leaseId)) {
+        throw new HubError('LEASE_NOT_FOUND', '浏览器租约已失效，请重新获取。')
+      }
+      return claimed
     }
     if (method === 'browser.status') {
       return {

@@ -6,10 +6,19 @@ const DEFAULT_MAX_USES = 50
 const DEFAULT_MAX_AGE_MS = 2 * 60 * 60_000
 const CLOSE_RETRY_MS = 5_000
 const DISPOSE_BUDGET_MS = 3_000
+const DEFAULT_WAIT_MS = 20_000
+const MAX_WAIT_MS = 25_000
 
 function positiveInteger(value, fallback) {
   const parsed = Number(value)
   return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : fallback
+}
+
+/** Kept under the client RPC timeout so a waiting task always gets an answer. */
+function boundedWait(value) {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) return DEFAULT_WAIT_MS
+  return Math.min(MAX_WAIT_MS, Math.max(0, Math.trunc(parsed)))
 }
 
 function targetId(value) {
@@ -26,16 +35,30 @@ function scopeKey(lease) {
   return appId && pageKey ? `${appId}\u0000${pageKey}` : null
 }
 
+/** Settles once: a waiter can be granted, dropped and timed out in any order. */
+function createWaiter(leaseId) {
+  const waiter = { leaseId, settled: false }
+  waiter.promise = new Promise(resolve => {
+    waiter.settle = value => {
+      if (waiter.settled) return
+      waiter.settled = true
+      resolve(value)
+    }
+  })
+  return waiter
+}
+
 /** Shape reported by `browser.status`, which every authenticated app can read: never includes targetId. */
-function publicRecord(record, now = Date.now()) {
+function publicRecord(record, now = Date.now(), queued = 0) {
   return {
     appId: record.appId,
     provider: record.provider,
     pageKey: record.pageKey,
-    activeLeases: record.leaseIds.size,
+    activeLeases: record.heldBy ? 1 : 0,
+    queued,
     useCount: record.useCount,
     ageMs: Math.max(0, now - record.createdAt),
-    state: record.leaseIds.size > 0 ? 'active' : 'warm',
+    state: record.heldBy ? 'active' : 'warm',
     retireOnRelease: record.retireOnRelease
   }
 }
@@ -44,8 +67,13 @@ function publicRecord(record, now = Date.now()) {
  * Event-driven ownership registry for pages created by trusted Hub clients.
  *
  * It never polls Chrome and never touches unregistered/manual pages. A single
- * one-shot timer closes warm pages at the next deadline; active pages are only
- * evaluated at acquire/register/release boundaries.
+ * one-shot timer closes warm pages at the next deadline; held pages are only
+ * evaluated at claim/register/release boundaries.
+ *
+ * Each `appId + pageKey` scope has one owning lease and a FIFO queue behind it.
+ * Concurrent tasks on the same page are allowed, but they take turns instead of
+ * driving one tab at once: the queue is handed over the moment the owner
+ * releases, so waiting costs no polling.
  */
 export class PageRegistry {
   constructor({
@@ -67,16 +95,40 @@ export class PageRegistry {
     this.setTimer = setTimer
     this.clearTimer = clearTimer
     this.records = new Map()
+    this.scopes = new Map()
     this.timer = null
     this.operation = Promise.resolve()
     this.totalClosed = 0
     this.closeFailures = 0
+    this.handovers = 0
   }
 
   serialize(task) {
     const run = this.operation.then(task, task)
     this.operation = run.catch(() => undefined)
     return run
+  }
+
+  scope(key) {
+    let scope = this.scopes.get(key)
+    if (!scope) {
+      scope = { ownerLeaseId: null, waiters: [] }
+      this.scopes.set(key, scope)
+    }
+    return scope
+  }
+
+  dropScopeIfIdle(key, scope) {
+    if (!scope.ownerLeaseId && scope.waiters.length === 0) this.scopes.delete(key)
+  }
+
+  queuedCount(key) {
+    return this.scopes.get(key)?.waiters.length || 0
+  }
+
+  positionOf(key, leaseId) {
+    const index = this.scopes.get(key)?.waiters.findIndex(waiter => waiter.leaseId === leaseId) ?? -1
+    return index < 0 ? 0 : index + 1
   }
 
   findByScope(key) {
@@ -88,9 +140,15 @@ export class PageRegistry {
     return record.useCount >= this.maxUses || now - record.createdAt >= this.maxAgeMs
   }
 
-  addLease(record, lease) {
-    if (record.leaseIds.has(lease.leaseId)) return
-    record.leaseIds.add(lease.leaseId)
+  /** A page is off limits to the sweeper while it is owned or someone is queued for it. */
+  heldOrQueued(record) {
+    const scope = this.scopes.get(record.scopeKey)
+    return Boolean(record.heldBy || scope?.ownerLeaseId || scope?.waiters.length)
+  }
+
+  attach(record, leaseId) {
+    if (record.heldBy === leaseId) return
+    record.heldBy = leaseId
     record.useCount += 1
     record.lastUsedAt = this.now()
     record.warmUntil = null
@@ -115,7 +173,7 @@ export class PageRegistry {
       this.timer = null
     }
     const deadlines = [...this.records.values()]
-      .filter(record => record.leaseIds.size === 0 && Number.isFinite(record.warmUntil))
+      .filter(record => !this.heldOrQueued(record) && Number.isFinite(record.warmUntil))
       .map(record => record.warmUntil)
     if (deadlines.length === 0) return
     const delay = Math.max(0, Math.min(...deadlines) - this.now())
@@ -127,33 +185,92 @@ export class PageRegistry {
   }
 
   /**
-   * Attach a fresh lease to the page already managed for its appId + pageKey.
-   *
-   * A page that has hit its use or age budget is retired here, before the task
-   * starts, so the work never runs on the very page that was due for rebuild.
-   * The returned targetId lets a client that has no memory of previous tasks
-   * (each task is its own process) attach to the warm page instead of opening a
-   * replacement; it is deliberately absent from `publicRecord`.
+   * Hand the scope's page to its new owner, retiring one that is past its use or
+   * age budget first so the task never runs on the page that was due for
+   * rebuild. The targetId goes only to the owning lease; it is deliberately
+   * absent from `publicRecord`, because a client that has no memory of previous
+   * tasks (each task is its own process) can only find the warm page this way.
    */
+  async ownerPayload(key, leaseId) {
+    const record = this.findByScope(key)
+    if (!record) return { page: null }
+    if (record.heldBy !== leaseId && this.expired(record)) {
+      record.retireOnRelease = true
+      await this.closeRecord(record)
+      this.schedule()
+      return { page: null }
+    }
+    this.attach(record, leaseId)
+    this.schedule()
+    return {
+      page: {
+        targetId: record.targetId,
+        useCount: record.useCount,
+        ageMs: Math.max(0, this.now() - record.createdAt)
+      }
+    }
+  }
+
+  /** browser.acquire: take the page when it is free, never block the caller. */
   async claimLease(lease) {
     return this.serialize(async () => {
-      const record = this.findByScope(scopeKey(lease))
-      if (!record) return null
-      if (record.leaseIds.size === 0 && this.expired(record)) {
-        record.retireOnRelease = true
-        await this.closeRecord(record)
-        this.schedule()
-        return null
+      const key = scopeKey(lease)
+      if (!key) return null
+      const scope = this.scope(key)
+      if (scope.ownerLeaseId && scope.ownerLeaseId !== lease.leaseId) {
+        let waiter = scope.waiters.find(item => item.leaseId === lease.leaseId)
+        if (!waiter) {
+          waiter = createWaiter(lease.leaseId)
+          scope.waiters.push(waiter)
+        }
+        return { busy: true, page: null, position: this.positionOf(key, lease.leaseId) }
       }
-      this.addLease(record, lease)
-      this.schedule()
-      // Only the sole holder is told where the page is. An overlapping lease
-      // keeps the page alive as before, but pointing a second task at a tab
-      // another task is driving is a decision this change does not make: such a
-      // client still opens its own page and gets the existing PAGE_KEY_BUSY.
-      const reusable = record.leaseIds.size === 1
-      return { ...publicRecord(record, this.now()), targetId: reusable ? record.targetId : null }
+      scope.ownerLeaseId = lease.leaseId
+      return { busy: false, ...(await this.ownerPayload(key, lease.leaseId)) }
     })
+  }
+
+  async grantOrEnqueue(key, lease) {
+    const scope = this.scope(key)
+    if (!scope.ownerLeaseId) scope.ownerLeaseId = lease.leaseId
+    if (scope.ownerLeaseId === lease.leaseId) {
+      scope.waiters = scope.waiters.filter(waiter => waiter.leaseId !== lease.leaseId)
+      return { granted: true, ...(await this.ownerPayload(key, lease.leaseId)) }
+    }
+    const queued = scope.waiters.find(waiter => waiter.leaseId === lease.leaseId)
+    if (!queued) scope.waiters.push(createWaiter(lease.leaseId))
+    return {
+      granted: false,
+      waiter: queued || scope.waiters[scope.waiters.length - 1],
+      position: this.positionOf(key, lease.leaseId)
+    }
+  }
+
+  /**
+   * page.claim: wait for this lease's turn on its appId + pageKey.
+   *
+   * The wait happens outside the serialized queue so one waiting task cannot
+   * stall page bookkeeping for everyone. A lease keeps its place across calls,
+   * so a client whose wait timed out resumes where it was rather than at the
+   * back; ownership granted between two calls is reported by the next one.
+   */
+  async claimPage(lease, params = {}) {
+    const key = scopeKey(lease)
+    if (!key) return { granted: true, page: null, position: 0 }
+    const waitMs = boundedWait(params.waitMs)
+    const first = await this.serialize(() => this.grantOrEnqueue(key, lease))
+    if (first.granted) return { granted: true, page: first.page, position: 0 }
+    if (waitMs === 0) return { granted: false, page: null, position: first.position }
+
+    let timer = null
+    const expiry = new Promise(resolve => {
+      timer = this.setTimer(() => resolve(null), waitMs)
+      timer?.unref?.()
+    })
+    const outcome = await Promise.race([first.waiter.promise, expiry])
+    if (timer) this.clearTimer(timer)
+    if (outcome) return outcome
+    return { granted: false, page: null, position: this.positionOf(key, lease.leaseId) }
   }
 
   async register(lease, params = {}) {
@@ -165,20 +282,26 @@ export class PageRegistry {
       if (existingTarget && existingTarget.scopeKey !== key) {
         throw new HubError('PAGE_OWNERSHIP_CONFLICT', '该标签已由另一个页面键管理。')
       }
+      const scope = this.scope(key)
+      if (scope.ownerLeaseId && scope.ownerLeaseId !== lease.leaseId) {
+        if (!existingTarget) await this.chrome.closePageTarget(id).catch(() => false)
+        throw new HubError('PAGE_KEY_BUSY', '同一应用页面仍被另一个任务使用，请先用 page.claim 排队。')
+      }
+      scope.ownerLeaseId = lease.leaseId
 
       if (existingTarget) {
-        this.addLease(existingTarget, lease)
+        this.attach(existingTarget, lease.leaseId)
         this.schedule()
-        return { registered: true, page: publicRecord(existingTarget, this.now()), limits: this.limits() }
+        return {
+          registered: true,
+          page: publicRecord(existingTarget, this.now(), this.queuedCount(key)),
+          limits: this.limits()
+        }
       }
 
+      // The owner is replacing its own managed page; nobody else can be driving it.
       const existingScope = this.findByScope(key)
       if (existingScope) {
-        const otherLeases = [...existingScope.leaseIds].filter(id => id !== lease.leaseId)
-        if (otherLeases.length > 0) {
-          await this.chrome.closePageTarget(id).catch(() => false)
-          throw new HubError('PAGE_KEY_BUSY', '同一应用页面仍被另一个任务使用。')
-        }
         const closed = await this.closeRecord(existingScope)
         if (!closed) {
           await this.chrome.closePageTarget(id).catch(() => false)
@@ -203,7 +326,7 @@ export class PageRegistry {
         appId: lease.appId,
         provider: lease.provider,
         pageKey: lease.pageKey,
-        leaseIds: new Set(),
+        heldBy: null,
         createdAt: now,
         lastUsedAt: now,
         warmUntil: null,
@@ -211,19 +334,47 @@ export class PageRegistry {
         retireOnRelease: false
       }
       this.records.set(id, record)
-      this.addLease(record, lease)
+      this.attach(record, lease.leaseId)
       this.schedule()
-      return { registered: true, page: publicRecord(record, this.now()), limits: this.limits() }
+      return {
+        registered: true,
+        page: publicRecord(record, this.now(), this.queuedCount(key)),
+        limits: this.limits()
+      }
     })
   }
 
+  /**
+   * Release drops this lease from every scope it touches: as the owner it hands
+   * the page straight to the next task in line, as a waiter it just leaves the
+   * queue. An expired lease is released the same way, so a client that dies
+   * while queued never blocks the line.
+   */
   async releaseLease(leaseId) {
     return this.serialize(async () => {
       const now = this.now()
-      for (const record of this.records.values()) {
-        if (!record.leaseIds.delete(leaseId) || record.leaseIds.size > 0) continue
-        if (record.retireOnRelease) await this.closeRecord(record)
-        else record.warmUntil = now + this.warmMs
+      for (const [key, scope] of [...this.scopes]) {
+        const waiting = scope.waiters.findIndex(waiter => waiter.leaseId === leaseId)
+        if (waiting >= 0) {
+          const [waiter] = scope.waiters.splice(waiting, 1)
+          waiter.settle({ granted: false, page: null, position: 0, released: true })
+        }
+        if (scope.ownerLeaseId === leaseId) {
+          scope.ownerLeaseId = null
+          const record = this.findByScope(key)
+          if (record?.heldBy === leaseId) {
+            record.heldBy = null
+            if (record.retireOnRelease) await this.closeRecord(record)
+            else record.warmUntil = now + this.warmMs
+          }
+          const next = scope.waiters.shift()
+          if (next) {
+            scope.ownerLeaseId = next.leaseId
+            this.handovers += 1
+            next.settle({ granted: true, ...(await this.ownerPayload(key, next.leaseId)) })
+          }
+        }
+        this.dropScopeIfIdle(key, scope)
       }
       this.schedule()
     })
@@ -237,7 +388,7 @@ export class PageRegistry {
   async evictWarm(count) {
     const now = this.now()
     const candidates = [...this.records.values()]
-      .filter(record => record.leaseIds.size === 0)
+      .filter(record => !this.heldOrQueued(record))
       .sort((left, right) => {
         const leftDue = left.retireOnRelease || this.expired(left, now) ? 0 : 1
         const rightDue = right.retireOnRelease || this.expired(right, now) ? 0 : 1
@@ -254,7 +405,7 @@ export class PageRegistry {
   async closeReleased({ force = false } = {}) {
     const now = this.now()
     for (const record of [...this.records.values()]) {
-      if (record.leaseIds.size > 0) continue
+      if (this.heldOrQueued(record)) continue
       const due = Number.isFinite(record.warmUntil) && record.warmUntil <= now
       if (force || record.retireOnRelease || due) await this.closeRecord(record)
     }
@@ -270,6 +421,12 @@ export class PageRegistry {
   reset() {
     if (this.timer) this.clearTimer(this.timer)
     this.timer = null
+    // The browser these pages lived in is gone; waiting clients must re-claim
+    // rather than hang on a queue for a page that no longer exists.
+    for (const scope of this.scopes.values()) {
+      for (const waiter of scope.waiters) waiter.settle({ granted: false, page: null, position: 0 })
+    }
+    this.scopes.clear()
     this.records.clear()
   }
 
@@ -295,18 +452,23 @@ export class PageRegistry {
       warmMs: this.warmMs,
       maxPages: this.maxPages,
       maxUses: this.maxUses,
-      maxAgeMs: this.maxAgeMs
+      maxAgeMs: this.maxAgeMs,
+      maxWaitMs: MAX_WAIT_MS
     }
   }
 
   status() {
-    const pages = [...this.records.values()].map(record => publicRecord(record, this.now()))
+    const now = this.now()
+    const pages = [...this.records.values()]
+      .map(record => publicRecord(record, now, this.queuedCount(record.scopeKey)))
     return {
       registered: pages.length,
       active: pages.filter(page => page.state === 'active').length,
       warm: pages.filter(page => page.state === 'warm').length,
+      waiting: [...this.scopes.values()].reduce((total, scope) => total + scope.waiters.length, 0),
       totalClosed: this.totalClosed,
       closeFailures: this.closeFailures,
+      handovers: this.handovers,
       limits: this.limits(),
       pages
     }

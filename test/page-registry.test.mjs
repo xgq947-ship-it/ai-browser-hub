@@ -81,7 +81,7 @@ test('long-lived provider page retires at a task boundary', async () => {
   assert.deepEqual(chrome.closed, ['target-flow'])
 })
 
-test('shared page stays alive until every overlapping lease is released', async () => {
+test('same-scope leases take FIFO turns on one managed page', async () => {
   let now = 5_000
   const chrome = new FakeChrome()
   chrome.targets.add('target-jimeng')
@@ -93,14 +93,32 @@ test('shared page stays alive until every overlapping lease is released', async 
   })
 
   await registry.register(lease(1, 'ai-video-canvas:jimeng'), { targetId: 'target-jimeng' })
-  await registry.claimLease(lease(2, 'ai-video-canvas:jimeng'))
+  const second = await registry.claimLease(lease(2, 'ai-video-canvas:jimeng'))
+  const third = await registry.claimLease(lease(3, 'ai-video-canvas:jimeng'))
+  assert.deepEqual([second.busy, second.position, third.busy, third.position], [true, 1, true, 2])
+
+  const secondTurn = registry.claimPage(lease(2, 'ai-video-canvas:jimeng'))
+  const thirdTurn = registry.claimPage(lease(3, 'ai-video-canvas:jimeng'))
+  assert.equal(registry.status().waiting, 2)
   await registry.releaseLease('lease-1')
+  const secondGranted = await secondTurn
+  assert.equal(secondGranted.granted, true)
+  assert.equal(secondGranted.page.targetId, 'target-jimeng')
+  assert.equal(registry.status().waiting, 1)
+
   now += 1_000
   await registry.sweepDue()
   assert.equal(registry.status().active, 1)
   assert.deepEqual(chrome.closed, [])
 
   await registry.releaseLease('lease-2')
+  const thirdGranted = await thirdTurn
+  assert.equal(thirdGranted.granted, true)
+  assert.equal(thirdGranted.page.targetId, 'target-jimeng')
+  assert.equal(registry.status().handovers, 2)
+  assert.equal(registry.status().waiting, 0)
+
+  await registry.releaseLease('lease-3')
   now += 101
   await registry.sweepDue()
   assert.equal(registry.status().registered, 0)
@@ -134,13 +152,13 @@ test('reusable managed page is reported to the next task but never leaked throug
   now += 5_000
 
   const claimed = await registry.claimLease(lease(2))
-  assert.equal(claimed.targetId, 'target-gemini')
-  assert.equal(claimed.useCount, 2)
+  assert.equal(claimed.page.targetId, 'target-gemini')
+  assert.equal(claimed.page.useCount, 2)
   assert.deepEqual(chrome.closed, [])
   assert.equal(JSON.stringify(registry.status()).includes('target-gemini'), false)
 })
 
-test('an overlapping lease is never pointed at a page another task is driving', async () => {
+test('a queued lease cannot register or close the page being driven by the owner', async () => {
   const chrome = new FakeChrome()
   chrome.targets.add('target-busy')
   const registry = new PageRegistry({ chrome, ...manualTimers() })
@@ -148,12 +166,41 @@ test('an overlapping lease is never pointed at a page another task is driving', 
   await registry.register(lease(1), { targetId: 'target-busy' })
   const overlapping = await registry.claimLease(lease(2))
 
-  assert.equal(overlapping.targetId, null, 'reuse is offered to the sole holder only')
-  assert.equal(overlapping.activeLeases, 2, 'the page still stays alive for both leases')
+  assert.equal(overlapping.page, null)
+  assert.equal(overlapping.busy, true)
+  assert.equal(overlapping.position, 1)
+  await assert.rejects(
+    () => registry.register(lease(2), { targetId: 'target-busy' }),
+    error => error.code === 'PAGE_KEY_BUSY'
+  )
+  assert.deepEqual(chrome.closed, [], 'the owner page must remain open')
+
   await assert.rejects(
     () => registry.register(lease(2), { targetId: 'target-second' }),
     error => error.code === 'PAGE_KEY_BUSY'
   )
+  assert.deepEqual(chrome.closed, ['target-second'], 'an unmanaged duplicate is closed')
+})
+
+test('a nonblocking waiter keeps its place and a released waiter leaves the queue', async () => {
+  const chrome = new FakeChrome()
+  const registry = new PageRegistry({ chrome, ...manualTimers() })
+  await registry.register(lease(1), { targetId: 'target-owner' })
+  await registry.claimLease(lease(2))
+  await registry.claimLease(lease(3))
+
+  const timedOut = await registry.claimPage(lease(2), { waitMs: 0 })
+  assert.deepEqual(timedOut, { granted: false, page: null, position: 1 })
+  assert.equal((await registry.claimPage(lease(3), { waitMs: 0 })).position, 2)
+
+  await registry.releaseLease('lease-2')
+  assert.equal(registry.status().waiting, 1)
+  assert.equal((await registry.claimPage(lease(3), { waitMs: 0 })).position, 1)
+
+  await registry.releaseLease('lease-1')
+  const thirdTurn = await registry.claimPage(lease(3), { waitMs: 0 })
+  assert.equal(thirdTurn.granted, true)
+  assert.equal(thirdTurn.page.targetId, 'target-owner')
 })
 
 test('page past its age budget is retired before the next task runs on it', async () => {
@@ -166,7 +213,7 @@ test('page past its age budget is retired before the next task runs on it', asyn
   await registry.releaseLease('lease-1')
   now = 1_001
 
-  assert.equal(await registry.claimLease(lease(2)), null)
+  assert.equal((await registry.claimLease(lease(2))).page, null)
   assert.deepEqual(chrome.closed, ['target-stale'])
   assert.equal(registry.status().registered, 0)
 })

@@ -16,6 +16,7 @@ Hub 仅监听 `127.0.0.1` 随机端口。客户端从当前用户共享目录的
 | `browser.acquire` | 获取后台 Chrome/CDP 与租约 |
 | `browser.heartbeat` | 延长租约 |
 | `browser.release` | 释放租约 |
+| `page.claim` | 按 FIFO 等待当前租约取得页面使用权 |
 | `page.register` | 把客户端明确拥有的 CDP target 绑定到当前租约 |
 | `browser.status` | 读取浏览器模式及活动租约 |
 | `auth.openLogin` | 用户主动打开普通可见登录窗口 |
@@ -25,7 +26,9 @@ Hub 仅监听 `127.0.0.1` 随机端口。客户端从当前用户共享目录的
 
 `page.register` 参数为 `leaseId` 与 `targetId`。Hub 按租约中的 `appId + pageKey` 管理页面，只记录页面身份、使用次数和生命周期状态，不记录 URL、Cookie 或页面内容。页面释放采用事件驱动的短时保温，不运行后台轮询。未注册页面始终视为用户页面，不得自动关闭。
 
-`browser.acquire` 的响应新增 `page` 字段：命中本租约 `appId + pageKey` 的保温页时为 `{targetId, useCount, ageMs}`，否则为 `null`。这是客户端得知可复用标签的唯一途径 —— 每个任务独立进程的 App 不会记得上一个任务的 `targetId`，另开标签会让 Hub 回收保温页，标签数就不再稳定。`page` 只按 scope 返回给同一 App 自己的页面，且仅在本租约是该页唯一持有者时非空 —— 同一 `pageKey` 存在重叠租约时为 `null`，该客户端仍按原有约定自建页面并得到 `PAGE_KEY_BUSY`。`browser.status` 面向所有已认证 App，因此永不包含 `targetId`。该字段是向后兼容的新增项，旧客户端忽略即可。
+`browser.acquire` 的响应包含 `page` 与 `pageClaim`。本租约立即取得 `appId + pageKey` 使用权时，`pageClaim` 为 `{granted:true, position:0}`，命中保温页时 `page` 为 `{targetId, useCount, ageMs}`，否则为 `null`。同一 scope 已被占用时，租约立即按申请顺序进入 FIFO 队列，`pageClaim` 为 `{granted:false, position:n}`；客户端不得创建或驱动标签，应调用 `page.claim` 长轮询，直到返回 `{granted:true, page}`。单次 `waitMs` 最大 25 秒，超时返回当前排位但不丢失队列位置；排队租约释放或过期后自动移出。Node/Python SDK 已封装循环等待和心跳。
+
+`page` 是客户端得知可复用标签的唯一途径 —— 每个任务独立进程的 App 不会记得上一个任务的 `targetId`，另开标签会让 Hub 回收保温页，标签数就不再稳定。它只返回给当前 scope 的唯一页面持有者；`browser.status` 面向所有已认证 App，因此永不包含 `targetId`。`pageClaim` 和 `page.claim` 是向后兼容的新增能力；未升级客户端若在页面繁忙时仍调用 `page.register`，Hub 会保留所有者标签、关闭该客户端新建的未托管重复标签，并返回 `PAGE_KEY_BUSY`。
 
 超过使用次数或存活上限的页面在 `browser.acquire` 的领取边界就地回收并返回 `page: null`，任务不会跑在正要重建的那一页上。托管页达到上限时按「已到期优先、其次最久未用」淘汰所需的最少数量，不清空其他 App 的保温页。守护进程退出前（含升级重启）会关闭自己仍持有的已释放托管页，避免留下无人认领的孤儿标签。
 
