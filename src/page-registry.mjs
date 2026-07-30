@@ -147,7 +147,12 @@ export class PageRegistry {
       }
       this.addLease(record, lease)
       this.schedule()
-      return { ...publicRecord(record, this.now()), targetId: record.targetId }
+      // Only the sole holder is told where the page is. An overlapping lease
+      // keeps the page alive as before, but pointing a second task at a tab
+      // another task is driving is a decision this change does not make: such a
+      // client still opens its own page and gets the existing PAGE_KEY_BUSY.
+      const reusable = record.leaseIds.size === 1
+      return { ...publicRecord(record, this.now()), targetId: reusable ? record.targetId : null }
     })
   }
 

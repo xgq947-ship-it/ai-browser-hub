@@ -115,7 +115,7 @@ export class HubServer {
         return {
           lease,
           browser,
-          page: reusable
+          page: reusable?.targetId
             ? { targetId: reusable.targetId, useCount: reusable.useCount, ageMs: reusable.ageMs }
             : null
         }

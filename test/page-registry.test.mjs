@@ -140,6 +140,22 @@ test('reusable managed page is reported to the next task but never leaked throug
   assert.equal(JSON.stringify(registry.status()).includes('target-gemini'), false)
 })
 
+test('an overlapping lease is never pointed at a page another task is driving', async () => {
+  const chrome = new FakeChrome()
+  chrome.targets.add('target-busy')
+  const registry = new PageRegistry({ chrome, ...manualTimers() })
+
+  await registry.register(lease(1), { targetId: 'target-busy' })
+  const overlapping = await registry.claimLease(lease(2))
+
+  assert.equal(overlapping.targetId, null, 'reuse is offered to the sole holder only')
+  assert.equal(overlapping.activeLeases, 2, 'the page still stays alive for both leases')
+  await assert.rejects(
+    () => registry.register(lease(2), { targetId: 'target-second' }),
+    error => error.code === 'PAGE_KEY_BUSY'
+  )
+})
+
 test('page past its age budget is retired before the next task runs on it', async () => {
   let now = 0
   const chrome = new FakeChrome()
