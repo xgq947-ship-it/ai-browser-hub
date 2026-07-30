@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { LeaseManager } from '../src/leases.mjs'
+import { PageRegistry } from '../src/page-registry.mjs'
 import { resolveHubPaths } from '../src/paths.mjs'
 import { HubServer } from '../src/server.mjs'
 
@@ -12,6 +13,7 @@ class FakeChrome {
     this.starts = 0
     this.stops = 0
     this.status = { running: false, mode: null, pid: null, cdpEndpoint: null }
+    this.closedTargets = []
   }
   async ensureBackground() {
     this.starts += 1
@@ -26,6 +28,10 @@ class FakeChrome {
   async stop() {
     this.stops += 1
     this.status = { running: false, mode: null, pid: null, cdpEndpoint: null }
+    return true
+  }
+  async closePageTarget(targetId) {
+    this.closedTargets.push(targetId)
     return true
   }
 }
@@ -49,4 +55,32 @@ test('two apps share one browser and login mode is blocked while leased', async 
   await server.dispatch('browser.release', { leaseId: second.lease.leaseId })
   await new Promise(resolve => setTimeout(resolve, 35))
   assert.equal(chrome.stops, 1)
+})
+
+test('registered page is retained briefly, reported without URLs, then closed at the task boundary', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'hub-pages-'))
+  const paths = resolveHubPaths({ env: { AI_BROWSER_HUB_HOME: home } })
+  const chrome = new FakeChrome()
+  const leases = new LeaseManager(paths.leasesDir)
+  const pages = new PageRegistry({ chrome, warmMs: 10 })
+  const server = new HubServer({ paths, chrome, leases, pages, idleMs: 50 })
+  await server.start()
+  t.after(() => server.close())
+
+  const acquired = await server.dispatch('browser.acquire', {
+    appId: 'ai-video-canvas', taskId: 'caption', provider: 'gemini-web', pageKey: 'gemini:main'
+  })
+  await server.dispatch('page.register', {
+    leaseId: acquired.lease.leaseId,
+    targetId: 'target-gemini'
+  })
+  const active = await server.dispatch('browser.status')
+  assert.equal(active.pageLifecycle.active, 1)
+  assert.equal(JSON.stringify(active.pageLifecycle).includes('https://'), false)
+
+  await server.dispatch('browser.release', { leaseId: acquired.lease.leaseId })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const released = await server.dispatch('browser.status')
+  assert.equal(released.pageLifecycle.registered, 0)
+  assert.deepEqual(chrome.closedTargets, ['target-gemini'])
 })

@@ -1,6 +1,6 @@
 {
   "name": "@sankaiai/browser-hub",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Per-user shared Google Chrome runtime for SankaiAI desktop apps",

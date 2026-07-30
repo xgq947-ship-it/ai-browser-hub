@@ -11,7 +11,7 @@
 1. 为 App 分配永久且唯一的反向域名 `appId`，例如 `com.example.videoapp`。
 2. CI 从 Hub 的固定 Release 下载当前平台载荷，并打进业务 App 的 resources。
 3. 桌面主进程启动业务后端前调用 `ensureHub(payloadDir)`；不要让 Python/页面层负责安装 Hub。
-4. 每次浏览器任务调用 `browser.acquire`，使用唯一 `taskId` 和稳定 `pageKey`；每 25 秒心跳，`finally` 中释放。
+4. 每次浏览器任务调用 `browser.acquire`，使用唯一 `taskId` 和稳定 `pageKey`；创建或选定明确属于本 App 的页面后调用 `page.register`；每 25 秒心跳，`finally` 中释放。
 5. 只在用户主动点击登录时调用 `auth.openLogin`。后台任务必须使用 Hub 返回的无头 CDP。
 6. App 退出和卸载只释放本 App 租约，不关闭 Chrome、不删除共享目录。
 
@@ -28,4 +28,4 @@ Node 主进程直接使用 `server/sdk/node.mjs`。Python 后端可在主进程�
 
 ## 发布门槛
 
-至少验证：两个 App 同时申请租约时返回同一 Chrome PID/CDP；一方退出不影响另一方；最后租约释放 120 秒后 Chrome 回收；首次登录后两个 App 都能判定登录态；旧 App 不会降级新 Hub；macOS arm64/x64 与 Windows x64 均由原生 CI runner 构建。
+至少验证：两个 App 同时申请租约时返回同一 Chrome PID/CDP；一方退出不影响另一方；注册页面不会随任务数增长；未注册用户页面永不被清理；最后租约释放 60 秒后 Chrome 回收；首次登录后两个 App 都能判定登录态；旧 App 不会降级新 Hub；macOS arm64/x64 与 Windows x64 均由原生 CI runner 构建。

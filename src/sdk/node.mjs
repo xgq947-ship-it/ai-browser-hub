@@ -253,6 +253,7 @@ export class HubClient {
   acquire(params) { return this.rpc('browser.acquire', { ...params, clientPid: process.pid }) }
   heartbeat(leaseId) { return this.rpc('browser.heartbeat', { leaseId }) }
   release(leaseId) { return this.rpc('browser.release', { leaseId }) }
+  registerPage(leaseId, targetId) { return this.rpc('page.register', { leaseId, targetId }) }
   status() { return this.rpc('browser.status') }
   openLogin(url) { return this.rpc('auth.openLogin', { url }) }
 }

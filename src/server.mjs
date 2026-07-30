@@ -2,9 +2,10 @@ import crypto from 'node:crypto'
 import http from 'node:http'
 import { HubError, asHubError } from './errors.mjs'
 import { writeJsonAtomic } from './io.mjs'
+import { PageRegistry } from './page-registry.mjs'
 import { HUB_PROTOCOL_VERSION, HUB_VERSION } from './paths.mjs'
 
-const DEFAULT_IDLE_MS = 120_000
+const DEFAULT_IDLE_MS = 60_000
 const DEFAULT_LOGIN_IDLE_MS = 30 * 60_000
 
 function json(response, status, body) {
@@ -30,12 +31,14 @@ export class HubServer {
     paths,
     chrome,
     leases,
+    pages,
     idleMs = Number(process.env.AI_BROWSER_HUB_IDLE_MS) || DEFAULT_IDLE_MS,
     loginIdleMs = Number(process.env.AI_BROWSER_HUB_LOGIN_IDLE_MS) || DEFAULT_LOGIN_IDLE_MS
   } = {}) {
     this.paths = paths
     this.chrome = chrome
     this.leases = leases
+    this.pages = pages || new PageRegistry({ chrome })
     this.idleMs = idleMs
     this.loginIdleMs = loginIdleMs
     this.token = crypto.randomBytes(32).toString('base64url')
@@ -44,6 +47,7 @@ export class HubServer {
     this.server = null
     this.idleTimer = null
     this.pruneTimer = null
+    this.removeLeaseListener = this.leases.onRelease(lease => this.pages.releaseLease(lease.leaseId))
   }
 
   cancelIdleStop() {
@@ -57,7 +61,10 @@ export class HubServer {
     if (this.leases.size > 0) return
     this.idleTimer = setTimeout(async () => {
       await this.leases.prune()
-      if (this.leases.size === 0) await this.chrome.stop().catch(() => undefined)
+      if (this.leases.size === 0) {
+        await this.chrome.stop().catch(() => undefined)
+        this.pages.reset()
+      }
     }, delayMs)
     this.idleTimer.unref?.()
   }
@@ -84,7 +91,10 @@ export class HubServer {
       const lease = await this.leases.acquire(params)
       this.cancelIdleStop()
       try {
+        const previous = await this.chrome.inspect()
         const browser = await this.chrome.ensureBackground(params.url || 'about:blank')
+        if (previous.pid !== browser.pid || previous.mode !== 'background') this.pages.reset()
+        await this.pages.claimLease(lease)
         return { lease, browser }
       } catch (error) {
         await this.leases.release(lease.leaseId)
@@ -100,10 +110,16 @@ export class HubServer {
       this.scheduleIdleStop()
       return { released }
     }
+    if (method === 'page.register') {
+      const lease = this.leases.get(params.leaseId)
+      if (!lease) throw new HubError('LEASE_NOT_FOUND', '浏览器租约已失效，请重新获取。')
+      return this.pages.register(lease, params)
+    }
     if (method === 'browser.status') {
       return {
         browser: await this.chrome.inspect(),
         leases: this.leases.list(),
+        pageLifecycle: this.pages.status(),
         idleMs: this.idleMs,
         loginIdleMs: this.loginIdleMs
       }
@@ -114,6 +130,7 @@ export class HubServer {
       }
       const url = String(params.url || 'https://gemini.google.com/app')
       const browser = await this.chrome.openLogin(url)
+      this.pages.reset()
       this.scheduleIdleStop(this.loginIdleMs)
       return { browser }
     }
@@ -180,6 +197,8 @@ export class HubServer {
   async close() {
     this.cancelIdleStop()
     if (this.pruneTimer) clearInterval(this.pruneTimer)
+    this.pages.dispose()
+    this.removeLeaseListener?.()
     if (!this.server) return
     await new Promise(resolve => this.server.close(resolve))
     this.server = null

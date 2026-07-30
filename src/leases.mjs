@@ -19,6 +19,7 @@ export class LeaseManager {
     this.leasesDir = leasesDir
     this.now = now
     this.leases = new Map()
+    this.releaseListeners = new Set()
   }
 
   async load() {
@@ -69,17 +70,30 @@ export class LeaseManager {
     return lease
   }
 
-  async release(leaseId) {
+  onRelease(listener) {
+    this.releaseListeners.add(listener)
+    return () => this.releaseListeners.delete(listener)
+  }
+
+  get(leaseId) {
+    return this.leases.get(String(leaseId || '')) || null
+  }
+
+  async release(leaseId, reason = 'released') {
     const id = String(leaseId || '')
+    const lease = this.leases.get(id) || null
     const existed = this.leases.delete(id)
     await rm(this.file(id), { force: true }).catch(() => undefined)
+    if (lease) {
+      for (const listener of this.releaseListeners) await listener(lease, reason)
+    }
     return existed
   }
 
   async prune() {
     const now = this.now()
     const expired = [...this.leases.values()].filter(lease => Number(lease.expiresAt) <= now)
-    for (const lease of expired) await this.release(lease.leaseId)
+    for (const lease of expired) await this.release(lease.leaseId, 'expired')
     return expired.length
   }
 

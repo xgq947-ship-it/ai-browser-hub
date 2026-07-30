@@ -39,7 +39,9 @@ const result = await withBrowserLease(hub, {
 
 登录按钮调用 `hub.openLogin('https://gemini.google.com/app')`。登录窗口是普通可见 Chrome，不带 CDP 和自动化参数；后台任务默认无头。存在其他 App 的活动租约时，Hub 会拒绝切换登录模式，避免中断任务。
 
-应用必须每 25 秒心跳，并在任务完成后释放租约。SDK 的 `withBrowserLease` 已包含这两步。浏览器在最后一个租约释放 120 秒后关闭，小型 Hub 守护进程保留以便下次快速接入。
+应用必须每 25 秒心跳，并在任务完成后释放租约。SDK 的 `withBrowserLease` 已包含这两步。受信任客户端可用 `page.register` 把自己明确创建的 CDP target 绑定到租约；Hub 只在任务边界管理这些已注册页面，绝不扫描或关闭未注册的用户页面。
+
+注册页面在任务后保温 30 秒，便于连续生成复用；同一页面累计 50 次任务或存活两小时后会在任务边界重建。注册页默认最多 12 个。最后一个租约释放 60 秒后关闭 Chrome，小型 Hub 守护进程保留以便下次快速接入。页面治理由 acquire/register/release 事件和单次到期定时器触发，不运行周期性标签巡检，也不创建监控标签。
 
 ## 开发与发布
 

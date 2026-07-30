@@ -134,6 +134,13 @@ class BrowserLease:
             except BrowserHubError:
                 return
 
+    def register_page(self, target_id: str) -> dict[str, Any]:
+        result = self.client.rpc("page.register", {
+            "leaseId": self.lease_id,
+            "targetId": target_id,
+        })
+        return result if isinstance(result, dict) else {}
+
     def release(self) -> None:
         if self._released:
             return

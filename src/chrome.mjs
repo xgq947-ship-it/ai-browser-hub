@@ -125,6 +125,11 @@ async function endpointReady(endpoint, timeout = 900) {
   }
 }
 
+function validTargetId(value) {
+  const normalized = String(value || '').trim()
+  return /^[a-zA-Z0-9_-]{4,128}$/.test(normalized) ? normalized : null
+}
+
 async function endpointFromActivePort(profileDir) {
   const content = await readFile(path.join(profileDir, 'DevToolsActivePort'), 'utf8')
   const [portText] = content.trim().split(/\r?\n/)
@@ -290,6 +295,23 @@ export class ChromeManager {
       await sleep(300)
       activateProcess(this.pid, this.platform)
       return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: null }
+    })
+  }
+
+  async closePageTarget(value) {
+    const id = validTargetId(value)
+    if (!id) throw new HubError('INVALID_PARAMS', '无效的 Chrome targetId。')
+    return this.serialize(async () => {
+      const status = await this.inspect()
+      if (status.mode !== 'background' || !status.cdpEndpoint) return true
+      try {
+        const response = await fetch(`${status.cdpEndpoint}/json/close/${encodeURIComponent(id)}`, {
+          signal: AbortSignal.timeout(1_500)
+        })
+        return response.ok || response.status === 404
+      } catch {
+        return false
+      }
     })
   }
 
