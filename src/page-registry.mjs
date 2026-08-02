@@ -1,4 +1,5 @@
 import { HubError } from './errors.mjs'
+import { writeJsonAtomic } from './io.mjs'
 
 const DEFAULT_WARM_MS = 30_000
 const DEFAULT_MAX_PAGES = 12
@@ -82,6 +83,9 @@ export class PageRegistry {
     maxPages = Number(process.env.AI_BROWSER_HUB_MAX_PAGES) || DEFAULT_MAX_PAGES,
     maxUses = Number(process.env.AI_BROWSER_HUB_PAGE_MAX_USES) || DEFAULT_MAX_USES,
     maxAgeMs = Number(process.env.AI_BROWSER_HUB_PAGE_MAX_AGE_MS) || DEFAULT_MAX_AGE_MS,
+    // Path where the owned targetId set is mirrored so a successor daemon can
+    // close orphan tabs after an unclean exit. Absent (tests) disables it.
+    persistPath = null,
     now = () => Date.now(),
     setTimer = setTimeout,
     clearTimer = clearTimeout
@@ -91,6 +95,8 @@ export class PageRegistry {
     this.maxPages = positiveInteger(maxPages, DEFAULT_MAX_PAGES)
     this.maxUses = positiveInteger(maxUses, DEFAULT_MAX_USES)
     this.maxAgeMs = positiveInteger(maxAgeMs, DEFAULT_MAX_AGE_MS)
+    this.persistPath = persistPath
+    this.chromePid = null
     this.now = now
     this.setTimer = setTimer
     this.clearTimer = clearTimer
@@ -101,6 +107,32 @@ export class PageRegistry {
     this.totalClosed = 0
     this.closeFailures = 0
     this.handovers = 0
+  }
+
+  /**
+   * The pid of the background Chrome these pages live in. Persisted alongside
+   * the targetIds so reconciliation only touches tabs when the surviving Chrome
+   * is provably the same process — a mismatched pid means those tabs are gone.
+   */
+  setBrowserPid(pid) {
+    this.chromePid = Number.isInteger(pid) ? pid : null
+  }
+
+  /**
+   * Mirror the owned targetId set to disk. Called from within serialized
+   * mutations so snapshots stay ordered; failures are swallowed because losing
+   * the mirror only weakens orphan cleanup, it never corrupts live state.
+   */
+  async persist() {
+    if (!this.persistPath) return
+    try {
+      await writeJsonAtomic(this.persistPath, {
+        chromePid: this.chromePid,
+        targetIds: [...this.records.keys()]
+      })
+    } catch {
+      // Best effort; the mirror is only read at the next daemon startup.
+    }
   }
 
   serialize(task) {
@@ -160,6 +192,7 @@ export class PageRegistry {
     if (closed) {
       this.records.delete(record.targetId)
       this.totalClosed += 1
+      await this.persist()
       return true
     }
     this.closeFailures += 1
@@ -335,6 +368,7 @@ export class PageRegistry {
       }
       this.records.set(id, record)
       this.attach(record, lease.leaseId)
+      await this.persist()
       this.schedule()
       return {
         registered: true,

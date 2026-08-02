@@ -4,6 +4,7 @@ import process from 'node:process'
 import { ChromeManager } from './chrome.mjs'
 import { readJson, writeJsonAtomic } from './io.mjs'
 import { LeaseManager } from './leases.mjs'
+import { createLogger } from './logger.mjs'
 import { resolveHubPaths } from './paths.mjs'
 import { commandOwnsHubDaemon, readProcessCommand } from './processes.mjs'
 import { HubServer } from './server.mjs'
@@ -65,9 +66,10 @@ const paths = resolveHubPaths()
 const ownsLock = await acquireDaemonLock(paths)
 if (!ownsLock) process.exit(0)
 
-const chrome = new ChromeManager({ profileDir: paths.profileDir })
+const log = createLogger({ logPath: paths.logPath })
+const chrome = new ChromeManager({ profileDir: paths.profileDir, log })
 const leases = new LeaseManager(paths.leasesDir)
-const server = new HubServer({ paths, chrome, leases })
+const server = new HubServer({ paths, chrome, leases, log })
 
 async function cleanup() {
   await server.close().catch(() => undefined)
@@ -82,11 +84,13 @@ process.once('SIGTERM', () => void cleanup().finally(() => process.exit(0)))
 process.once('SIGINT', () => void cleanup().finally(() => process.exit(0)))
 process.once('uncaughtException', error => {
   process.stderr.write(`${error?.stack || error}\n`)
-  void cleanup().finally(() => process.exit(1))
+  void log.error('uncaughtException', { message: String(error?.stack || error) })
+    .finally(() => cleanup().finally(() => process.exit(1)))
 })
 process.once('unhandledRejection', error => {
   process.stderr.write(`${error?.stack || error}\n`)
-  void cleanup().finally(() => process.exit(1))
+  void log.error('unhandledRejection', { message: String(error?.stack || error) })
+    .finally(() => cleanup().finally(() => process.exit(1)))
 })
 
 await server.start()

@@ -2,7 +2,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 export const HUB_PROTOCOL_VERSION = '1.0.0'
-export const HUB_VERSION = '0.1.3'
+export const HUB_VERSION = '0.1.4'
 
 export function resolveHubHome({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
   const override = String(env.AI_BROWSER_HUB_HOME || '').trim()
@@ -26,6 +26,8 @@ export function resolveHubPaths(options = {}) {
     profileDir: path.join(home, 'data', 'profile-v1'),
     runtimeDir: path.join(home, 'runtime'),
     statePath: path.join(home, 'runtime', 'hub-state.json'),
+    logPath: path.join(home, 'runtime', 'hub.log'),
+    managedPagesPath: path.join(home, 'runtime', 'managed-pages.json'),
     lifecycleLockDir: path.join(home, 'runtime', 'lifecycle.lock'),
     lifecycleLockPath: path.join(home, 'runtime', 'lifecycle.lock', 'owner.json'),
     lockDir: path.join(home, 'runtime', 'daemon.lock'),

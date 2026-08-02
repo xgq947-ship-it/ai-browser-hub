@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  ChromeManager,
   commandOwnsProfile,
   detachedOptions,
   isTopLevelChromeCommand,
@@ -34,4 +35,40 @@ test('Windows process parsing supports quoted profile paths', () => {
 test('Windows background startup hides console while explicit login remains visible', () => {
   assert.equal(detachedOptions('win32').windowsHide, true)
   assert.equal(detachedOptions('win32', { visible: true }).windowsHide, false)
+})
+
+test('inspect coalesces the blocking process scan behind a short cache', async () => {
+  let scans = 0
+  let clock = 1_000
+  let endpointAlive = true
+  const chrome = new ChromeManager({
+    profileDir: '/x',
+    platform: 'darwin',
+    now: () => clock,
+    inspectCacheMs: 1_000,
+    scan: () => {
+      scans += 1
+      return { pid: 42, command: '/Google Chrome --user-data-dir=/x --remote-debugging-port=0' }
+    },
+    readEndpoint: async () => 'http://127.0.0.1:1234',
+    probe: async () => endpointAlive
+  })
+
+  const first = await chrome.inspect()
+  assert.equal(first.mode, 'background')
+  assert.equal(first.cdpEndpoint, 'http://127.0.0.1:1234')
+  assert.equal(scans, 1)
+
+  await chrome.inspect()
+  assert.equal(scans, 1, 'a second inspect within the TTL reuses the scan')
+
+  endpointAlive = false
+  const dead = await chrome.inspect()
+  assert.equal(scans, 2, 'a cached endpoint that stops answering forces a rescan')
+  assert.equal(dead.cdpEndpoint, null, 'a dead endpoint is never handed out from cache')
+
+  endpointAlive = true
+  clock += 5_000
+  await chrome.inspect()
+  assert.equal(scans, 3, 'the cache expires after its TTL')
 })

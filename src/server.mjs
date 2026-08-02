@@ -1,7 +1,9 @@
 import crypto from 'node:crypto'
 import http from 'node:http'
+import { rm } from 'node:fs/promises'
 import { HubError, asHubError } from './errors.mjs'
-import { writeJsonAtomic } from './io.mjs'
+import { readJson, writeJsonAtomic } from './io.mjs'
+import { noopLogger } from './logger.mjs'
 import { PageRegistry } from './page-registry.mjs'
 import { HUB_PROTOCOL_VERSION, HUB_VERSION } from './paths.mjs'
 
@@ -42,13 +44,15 @@ export class HubServer {
     chrome,
     leases,
     pages,
+    log = noopLogger,
     idleMs = Number(process.env.AI_BROWSER_HUB_IDLE_MS) || DEFAULT_IDLE_MS,
     loginIdleMs = Number(process.env.AI_BROWSER_HUB_LOGIN_IDLE_MS) || DEFAULT_LOGIN_IDLE_MS
   } = {}) {
     this.paths = paths
     this.chrome = chrome
     this.leases = leases
-    this.pages = pages || new PageRegistry({ chrome })
+    this.log = log
+    this.pages = pages || new PageRegistry({ chrome, persistPath: paths?.managedPagesPath })
     this.idleMs = idleMs
     this.loginIdleMs = loginIdleMs
     this.token = crypto.randomBytes(32).toString('base64url')
@@ -65,6 +69,31 @@ export class HubServer {
     const identity = browserIdentity(browser)
     if (identity === null || identity !== this.browserIdentity) this.pages.reset()
     this.browserIdentity = identity
+    this.pages.setBrowserPid(browser?.mode === 'background' ? browser.pid : null)
+  }
+
+  /**
+   * A predecessor daemon that was SIGKILLed (or lost to power failure) leaves its
+   * registered tabs open in a Chrome that outlives it, and this fresh instance
+   * starts with an empty registry — so nobody would ever reclaim them. Close them
+   * from the persisted targetId set, but only when the surviving Chrome is the
+   * very process that owned them (pid match): a different pid means that Chrome is
+   * gone and the tabs with it, so we touch nothing and honor "never close a page
+   * we do not own". `generation` resets to 0 on restart, so pid is the only
+   * durable identity here.
+   */
+  async reconcileManagedPages(browser) {
+    const persisted = await readJson(this.paths.managedPagesPath)
+    const targetIds = Array.isArray(persisted?.targetIds) ? persisted.targetIds : []
+    const pidMatch = Number.isInteger(persisted?.chromePid) && browser?.pid === persisted.chromePid
+    let closed = 0
+    // Close the orphans in one parallel batch so a handful of hung targets cannot
+    // add up to the whole ensureHub startup budget (this runs before we publish).
+    if (browser?.mode === 'background' && browser.cdpEndpoint && pidMatch && targetIds.length) {
+      closed = await this.chrome.closePageTargets(targetIds).catch(() => 0)
+    }
+    if (persisted) this.log.info('reconcile', { orphans: targetIds.length, closed, pidMatch })
+    await rm(this.paths.managedPagesPath, { force: true }).catch(() => undefined)
   }
 
   cancelIdleStop() {
@@ -201,6 +230,13 @@ export class HubServer {
 
   async start() {
     await this.leases.load()
+    // Reclaim orphan tabs BEFORE publishing the state file. The moment clients
+    // can reach us they may acquire and page.register, and a mirror written by
+    // that fresh page must not be clobbered by reconciliation's cleanup — that
+    // would unmirror a live page and reintroduce the leak this prevents.
+    const browser = await this.chrome.inspect().catch(() => ({ mode: null }))
+    await this.reconcileManagedPages(browser).catch(() => undefined)
+
     this.server = http.createServer((request, response) => void this.handle(request, response))
     await new Promise((resolve, reject) => {
       this.server.once('error', reject)
@@ -223,12 +259,13 @@ export class HubServer {
       if (pruned > 0) this.scheduleIdleStop()
     }, 15_000)
     this.pruneTimer.unref?.()
-    const browser = await this.chrome.inspect().catch(() => ({ mode: null }))
     this.scheduleIdleStop(browser.mode === 'login' ? this.loginIdleMs : this.idleMs)
+    this.log.info('hub.start', { pid: process.pid, port: address.port, version: HUB_VERSION })
     return state
   }
 
   async close() {
+    this.log.info('hub.stop', { pid: process.pid })
     this.cancelIdleStop()
     if (this.pruneTimer) clearInterval(this.pruneTimer)
     this.removeLeaseListener?.()

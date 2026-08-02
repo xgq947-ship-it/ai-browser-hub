@@ -4,6 +4,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { HubError } from './errors.mjs'
 import { sleep } from './io.mjs'
+import { noopLogger } from './logger.mjs'
+
+// A background acquire calls inspect() unconditionally, and inspect()'s process
+// scan is a synchronous spawn that blocks the single daemon event loop. Coalesce
+// bursts of acquires behind a short cache; a hit still asynchronously re-probes
+// the live endpoint so a dead CDP address is never handed to a client.
+const INSPECT_CACHE_MS = 1_000
 
 function quotedProfileMarkers(profileDir) {
   return [
@@ -204,10 +211,27 @@ export async function stopProfileChrome(profileDir, platform = process.platform)
 }
 
 export class ChromeManager {
-  constructor({ profileDir, env = process.env, platform = process.platform } = {}) {
+  constructor({
+    profileDir,
+    env = process.env,
+    platform = process.platform,
+    log = noopLogger,
+    now = () => Date.now(),
+    inspectCacheMs = INSPECT_CACHE_MS,
+    // Seams so inspect() can be exercised without spawning real processes.
+    scan = findProfileChrome,
+    probe = endpointReady,
+    readEndpoint = endpointFromActivePort
+  } = {}) {
     this.profileDir = profileDir
     this.env = env
     this.platform = platform
+    this.log = log
+    this.now = now
+    this.inspectCacheMs = inspectCacheMs
+    this.scan = scan
+    this.probe = probe
+    this.readEndpoint = readEndpoint
     this.mode = null
     this.pid = null
     this.endpoint = null
@@ -216,6 +240,7 @@ export class ChromeManager {
     // Bumped on every real background launch so callers can tell a reused
     // browser from a replacement without paying for another process scan.
     this.generation = 0
+    this.inspectCache = null
   }
 
   serialize(task) {
@@ -224,21 +249,41 @@ export class ChromeManager {
     return run
   }
 
+  invalidateInspect() {
+    this.inspectCache = null
+  }
+
   async inspect() {
-    const instance = findProfileChrome(this.profileDir, this.platform)
+    const cached = this.inspectCache
+    if (cached && this.now() - cached.at < this.inspectCacheMs) {
+      // Login mode has no endpoint to probe, so trust it for the short TTL.
+      if (cached.result.mode === 'login') return cached.result
+      // A cached background endpoint is only reused once it still answers; a
+      // negative probe falls through to a full scan rather than lying.
+      if (cached.result.mode === 'background' && cached.result.cdpEndpoint
+        && await this.probe(cached.result.cdpEndpoint)) {
+        return cached.result
+      }
+    }
+    const instance = this.scan(this.profileDir, this.platform)
     if (!instance) {
       this.mode = null
       this.pid = null
       this.endpoint = null
       this.loginUrl = null
+      // Never cache "not running": Chrome may be launched by us or externally
+      // moments later, and a stale miss must not outlive the fact.
+      this.inspectCache = null
       return { running: false, mode: null, pid: null, cdpEndpoint: null, generation: this.generation }
     }
     const automated = /--remote-debugging-port(?:=|\s)/.test(instance.command)
-    const endpoint = automated ? await endpointFromActivePort(this.profileDir).catch(() => null) : null
+    const endpoint = automated ? await this.readEndpoint(this.profileDir).catch(() => null) : null
     this.mode = automated ? 'background' : 'login'
     this.pid = instance.pid
-    this.endpoint = endpoint && await endpointReady(endpoint) ? endpoint : null
-    return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: this.endpoint, generation: this.generation }
+    this.endpoint = endpoint && await this.probe(endpoint) ? endpoint : null
+    const result = { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: this.endpoint, generation: this.generation }
+    this.inspectCache = { result, at: this.now() }
+    return result
   }
 
   async ensureBackground(initialUrl = 'about:blank') {
@@ -247,6 +292,7 @@ export class ChromeManager {
       if (status.mode === 'background' && status.cdpEndpoint) return status
       if (status.running) {
         const stopped = await stopProfileChrome(this.profileDir, this.platform)
+        this.invalidateInspect()
         if (!stopped) throw new HubError('CHROME_BUSY', '共享登录窗口仍在运行，请关闭后重试。')
       }
       await mkdir(this.profileDir, { recursive: true })
@@ -274,7 +320,10 @@ export class ChromeManager {
       this.mode = 'background'
       this.loginUrl = null
       this.generation += 1
-      return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: this.endpoint, generation: this.generation }
+      const result = { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: this.endpoint, generation: this.generation }
+      this.inspectCache = { result, at: this.now() }
+      this.log.info('chrome.launch', { pid: this.pid, generation: this.generation })
+      return result
     })
   }
 
@@ -308,6 +357,8 @@ export class ChromeManager {
       this.mode = 'login'
       this.endpoint = null
       this.loginUrl = url
+      this.invalidateInspect()
+      this.log.info('chrome.login', { pid: this.pid })
       await sleep(300)
       activateProcess(this.pid, this.platform)
       return { running: true, mode: this.mode, pid: this.pid, cdpEndpoint: null, generation: this.generation }
@@ -330,6 +381,28 @@ export class ChromeManager {
     })
   }
 
+  /**
+   * Close many managed targets against a single endpoint in one critical section,
+   * in parallel. Used only by startup reconciliation, where the targets belong to
+   * a Chrome that outlived the previous daemon; a target that is already gone
+   * answers 404, which counts as closed. Returns how many were actually closed.
+   */
+  async closePageTargets(values) {
+    const ids = [...new Set(values.map(validTargetId).filter(Boolean))]
+    if (ids.length === 0) return 0
+    return this.serialize(async () => {
+      let endpoint = this.mode === 'background' ? this.endpoint : null
+      if (!endpoint) {
+        const status = await this.inspect()
+        endpoint = status.mode === 'background' ? status.cdpEndpoint : null
+      }
+      // No background endpoint means that Chrome, and its tabs, are already gone.
+      if (!endpoint) return 0
+      const results = await Promise.all(ids.map(id => closeTargetOnce(endpoint, id)))
+      return results.filter(result => result === true).length
+    })
+  }
+
   async stop() {
     return this.serialize(async () => {
       const stopped = await stopProfileChrome(this.profileDir, this.platform)
@@ -337,6 +410,8 @@ export class ChromeManager {
       this.pid = null
       this.endpoint = null
       this.loginUrl = null
+      this.invalidateInspect()
+      this.log.info('chrome.stop', { stopped })
       return stopped
     })
   }

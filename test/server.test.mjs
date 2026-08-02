@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -34,6 +34,13 @@ class FakeChrome {
   async closePageTarget(targetId) {
     this.closedTargets.push(targetId)
     return true
+  }
+  async closePageTargets(targetIds) {
+    let closed = 0
+    for (const id of targetIds) {
+      if (await this.closePageTarget(id)) closed += 1
+    }
+    return closed
   }
 }
 
@@ -177,6 +184,66 @@ test('Node SDK waits for its FIFO turn before returning a busy page', async t =>
   assert.equal(second.page.targetId, 'target-gemini')
   assert.equal(second.pageClaim.granted, true)
   await client.release(second.lease.leaseId)
+})
+
+async function seedMirror(paths, mirror) {
+  await mkdir(path.dirname(paths.managedPagesPath), { recursive: true })
+  await writeFile(paths.managedPagesPath, `${JSON.stringify(mirror)}\n`)
+}
+
+test('a successor daemon closes the orphan tabs an unclean exit left behind', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'hub-reconcile-'))
+  const paths = resolveHubPaths({ env: { AI_BROWSER_HUB_HOME: home } })
+  await seedMirror(paths, { chromePid: 4242, targetIds: ['orphan-a', 'orphan-b'] })
+  const chrome = new FakeChrome()
+  chrome.status = { running: true, mode: 'background', pid: 4242, cdpEndpoint: 'http://127.0.0.1:9' }
+  const leases = new LeaseManager(paths.leasesDir)
+  const server = new HubServer({ paths, chrome, leases, idleMs: 10_000 })
+  await server.start()
+  t.after(() => server.close())
+
+  assert.deepEqual(chrome.closedTargets.sort(), ['orphan-a', 'orphan-b'])
+  const clearedMirror = await readFile(paths.managedPagesPath, 'utf8').then(() => false).catch(() => true)
+  assert.equal(clearedMirror, true, 'the mirror is cleared so the next start does not reclose stale ids')
+})
+
+test('reconciliation touches no tabs when the surviving Chrome pid differs', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'hub-reconcile-pid-'))
+  const paths = resolveHubPaths({ env: { AI_BROWSER_HUB_HOME: home } })
+  await seedMirror(paths, { chromePid: 9999, targetIds: ['ghost-a'] })
+  const chrome = new FakeChrome()
+  chrome.status = { running: true, mode: 'background', pid: 4242, cdpEndpoint: 'http://127.0.0.1:9' }
+  const leases = new LeaseManager(paths.leasesDir)
+  const server = new HubServer({ paths, chrome, leases, idleMs: 10_000 })
+  await server.start()
+  t.after(() => server.close())
+
+  assert.deepEqual(chrome.closedTargets, [], 'a different pid means those tabs are gone; never close them')
+})
+
+test('reconciliation completes before registration, so a fresh page is mirrored not clobbered', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'hub-mirror-'))
+  const paths = resolveHubPaths({ env: { AI_BROWSER_HUB_HOME: home } })
+  // A predecessor left an orphan the surviving Chrome (pid 7) still holds.
+  await seedMirror(paths, { chromePid: 7, targetIds: ['orphan-a'] })
+  const chrome = new FakeChrome()
+  chrome.status = { running: true, mode: 'background', pid: 7, cdpEndpoint: 'http://127.0.0.1:9' }
+  const leases = new LeaseManager(paths.leasesDir)
+  const server = new HubServer({ paths, chrome, leases, idleMs: 10_000 })
+  await server.start()
+  t.after(() => server.close())
+
+  assert.deepEqual(chrome.closedTargets, ['orphan-a'], 'the seeded orphan is reclaimed at startup')
+
+  const acquired = await server.dispatch('browser.acquire', {
+    appId: 'ai-video-canvas', taskId: 'shot-1', provider: 'gemini-web', pageKey: 'gemini:main'
+  })
+  await server.dispatch('page.register', { leaseId: acquired.lease.leaseId, targetId: 'target-new' })
+
+  const mirror = JSON.parse(await readFile(paths.managedPagesPath, 'utf8'))
+  assert.deepEqual(mirror.targetIds, ['target-new'], 'the freshly registered page owns the mirror')
+  assert.equal(mirror.chromePid, 7, 'the mirror carries the background Chrome pid ensureBackground reported')
+  await server.dispatch('browser.release', { leaseId: acquired.lease.leaseId })
 })
 
 test('releasing a queued lease cancels its pending page claim', async t => {
