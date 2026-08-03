@@ -24,7 +24,7 @@ Hub 仅监听 `127.0.0.1` 随机端口。客户端从当前用户共享目录的
 
 协议只承诺同一主版本兼容；`hub.hello`、`browser.status`、`hub.shutdown` 是跨主版本升级所需的稳定引导方法。旧 App 遇到已安装的不兼容新主版本时提示更新自身，绝不降级 Hub。未知方法、参数错误、登录切换冲突和升级冲突分别返回结构化 `METHOD_NOT_FOUND`、`INVALID_PARAMS`、`BROWSER_BUSY`、`UPGRADE_BUSY`。业务 App 应展示消息并保留原错误码，不自行强制关闭共享进程。
 
-`page.register` 参数为 `leaseId` 与 `targetId`。Hub 按租约中的 `appId + pageKey` 管理页面，只记录页面身份、使用次数和生命周期状态，不记录 URL、Cookie 或页面内容。页面释放采用事件驱动的短时保温，不运行后台轮询。未注册页面始终视为用户页面，不得自动关闭。
+`page.register` 参数为 `leaseId` 与 `targetId`。Hub 按租约中的 `appId + pageKey` 管理页面，只记录页面身份、使用次数和生命周期状态，不记录 URL、Cookie 或页面内容。页面释放采用事件驱动的短时保温，不运行后台轮询。未注册页面始终视为用户页面，不得自动关闭。任务边界上的托管页回收（保温到期、超龄/超次淘汰）在锁外执行标签关闭：发起方仍会等待自己那次关闭完成，但其他 `appId + pageKey` 的 acquire/claim/register/release 不会被它阻塞，一个应用关标签不再拖慢另一个应用取页。
 
 `browser.acquire` 的响应包含 `page` 与 `pageClaim`。本租约立即取得 `appId + pageKey` 使用权时，`pageClaim` 为 `{granted:true, position:0}`，命中保温页时 `page` 为 `{targetId, useCount, ageMs}`，否则为 `null`。同一 scope 已被占用时，租约立即按申请顺序进入 FIFO 队列，`pageClaim` 为 `{granted:false, position:n}`；客户端不得创建或驱动标签，应调用 `page.claim` 长轮询，直到返回 `{granted:true, page}`。单次 `waitMs` 最大 25 秒，超时返回当前排位但不丢失队列位置；排队租约释放或过期后自动移出。Node/Python SDK 已封装循环等待和心跳。
 

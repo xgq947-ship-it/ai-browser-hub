@@ -165,7 +165,9 @@ export class PageRegistry {
 
   findByScope(key) {
     if (!key) return null
-    return [...this.records.values()].find(record => record.scopeKey === key) || null
+    // A record being torn down (closing) is invisible to new owners: it can no
+    // longer be reused or handed over, only finalized.
+    return [...this.records.values()].find(record => record.scopeKey === key && !record.closing) || null
   }
 
   expired(record, now = this.now()) {
@@ -200,13 +202,60 @@ export class PageRegistry {
     return false
   }
 
+  /**
+   * Mark a record for teardown inside the lock without doing the slow Chrome
+   * close there. Once `closing` is set the record is off limits to new owners,
+   * the sweeper, and eviction, so releasing the lock and closing the tab
+   * afterwards is safe. Collected into a caller-local list, never a shared one,
+   * so one scope's close can never be awaited by another scope's operation.
+   */
+  markClosing(record, collected) {
+    if (record.closing) return
+    record.closing = true
+    record.warmUntil = null
+    collected.push(record)
+  }
+
+  /**
+   * Perform the slow tab closes gathered under the lock, now that it is
+   * released. The triggering call still awaits its own closes — so callers that
+   * assert a tab is gone on return keep working — but every other scope's
+   * bookkeeping runs freely while these are in flight. That is the whole point:
+   * a task-boundary retire no longer blocks an unrelated app's claim.
+   */
+  async closeMarked(collected) {
+    if (collected.length === 0) return
+    for (const record of collected) {
+      const closed = await this.chrome.closePageTarget(record.targetId).catch(() => false)
+      await this.serialize(() => this.finalizeClose(record, closed))
+    }
+  }
+
+  finalizeClose(record, closed) {
+    // Disposal or a browser reset may have dropped the record already.
+    if (!this.records.has(record.targetId)) return undefined
+    if (closed) {
+      this.records.delete(record.targetId)
+      this.totalClosed += 1
+      this.schedule()
+      return this.persist()
+    }
+    // The close failed; hand the tab back to the warm pool for a later retry
+    // instead of stranding it as permanently invisible.
+    this.closeFailures += 1
+    record.closing = false
+    record.warmUntil = this.now() + CLOSE_RETRY_MS
+    this.schedule()
+    return undefined
+  }
+
   schedule() {
     if (this.timer) {
       this.clearTimer(this.timer)
       this.timer = null
     }
     const deadlines = [...this.records.values()]
-      .filter(record => !this.heldOrQueued(record) && Number.isFinite(record.warmUntil))
+      .filter(record => !record.closing && !this.heldOrQueued(record) && Number.isFinite(record.warmUntil))
       .map(record => record.warmUntil)
     if (deadlines.length === 0) return
     const delay = Math.max(0, Math.min(...deadlines) - this.now())
@@ -224,12 +273,12 @@ export class PageRegistry {
    * absent from `publicRecord`, because a client that has no memory of previous
    * tasks (each task is its own process) can only find the warm page this way.
    */
-  async ownerPayload(key, leaseId) {
+  ownerPayload(key, leaseId, collected) {
     const record = this.findByScope(key)
     if (!record) return { page: null }
     if (record.heldBy !== leaseId && this.expired(record)) {
       record.retireOnRelease = true
-      await this.closeRecord(record)
+      this.markClosing(record, collected)
       this.schedule()
       return { page: null }
     }
@@ -246,7 +295,8 @@ export class PageRegistry {
 
   /** browser.acquire: take the page when it is free, never block the caller. */
   async claimLease(lease) {
-    return this.serialize(async () => {
+    const toClose = []
+    const result = await this.serialize(() => {
       const key = scopeKey(lease)
       if (!key) return null
       const scope = this.scope(key)
@@ -259,16 +309,18 @@ export class PageRegistry {
         return { busy: true, page: null, position: this.positionOf(key, lease.leaseId) }
       }
       scope.ownerLeaseId = lease.leaseId
-      return { busy: false, ...(await this.ownerPayload(key, lease.leaseId)) }
+      return { busy: false, ...this.ownerPayload(key, lease.leaseId, toClose) }
     })
+    await this.closeMarked(toClose)
+    return result
   }
 
-  async grantOrEnqueue(key, lease) {
+  grantOrEnqueue(key, lease, collected) {
     const scope = this.scope(key)
     if (!scope.ownerLeaseId) scope.ownerLeaseId = lease.leaseId
     if (scope.ownerLeaseId === lease.leaseId) {
       scope.waiters = scope.waiters.filter(waiter => waiter.leaseId !== lease.leaseId)
-      return { granted: true, ...(await this.ownerPayload(key, lease.leaseId)) }
+      return { granted: true, ...this.ownerPayload(key, lease.leaseId, collected) }
     }
     const queued = scope.waiters.find(waiter => waiter.leaseId === lease.leaseId)
     if (!queued) scope.waiters.push(createWaiter(lease.leaseId))
@@ -291,7 +343,9 @@ export class PageRegistry {
     const key = scopeKey(lease)
     if (!key) return { granted: true, page: null, position: 0 }
     const waitMs = boundedWait(params.waitMs)
-    const first = await this.serialize(() => this.grantOrEnqueue(key, lease))
+    const toClose = []
+    const first = await this.serialize(() => this.grantOrEnqueue(key, lease, toClose))
+    await this.closeMarked(toClose)
     if (first.granted) return { granted: true, page: first.page, position: 0 }
     if (waitMs === 0) return { granted: false, page: null, position: first.position }
 
@@ -364,7 +418,8 @@ export class PageRegistry {
         lastUsedAt: now,
         warmUntil: null,
         useCount: 0,
-        retireOnRelease: false
+        retireOnRelease: false,
+        closing: false
       }
       this.records.set(id, record)
       this.attach(record, lease.leaseId)
@@ -385,7 +440,8 @@ export class PageRegistry {
    * while queued never blocks the line.
    */
   async releaseLease(leaseId) {
-    return this.serialize(async () => {
+    const toClose = []
+    await this.serialize(() => {
       const now = this.now()
       for (const [key, scope] of [...this.scopes]) {
         const waiting = scope.waiters.findIndex(waiter => waiter.leaseId === leaseId)
@@ -398,20 +454,21 @@ export class PageRegistry {
           const record = this.findByScope(key)
           if (record?.heldBy === leaseId) {
             record.heldBy = null
-            if (record.retireOnRelease) await this.closeRecord(record)
+            if (record.retireOnRelease) this.markClosing(record, toClose)
             else record.warmUntil = now + this.warmMs
           }
           const next = scope.waiters.shift()
           if (next) {
             scope.ownerLeaseId = next.leaseId
             this.handovers += 1
-            next.settle({ granted: true, ...(await this.ownerPayload(key, next.leaseId)) })
+            next.settle({ granted: true, ...this.ownerPayload(key, next.leaseId, toClose) })
           }
         }
         this.dropScopeIfIdle(key, scope)
       }
       this.schedule()
     })
+    await this.closeMarked(toClose)
   }
 
   /**
@@ -422,7 +479,7 @@ export class PageRegistry {
   async evictWarm(count) {
     const now = this.now()
     const candidates = [...this.records.values()]
-      .filter(record => !this.heldOrQueued(record))
+      .filter(record => !record.closing && !this.heldOrQueued(record))
       .sort((left, right) => {
         const leftDue = left.retireOnRelease || this.expired(left, now) ? 0 : 1
         const rightDue = right.retireOnRelease || this.expired(right, now) ? 0 : 1
@@ -446,10 +503,17 @@ export class PageRegistry {
   }
 
   async sweepDue() {
-    return this.serialize(async () => {
-      await this.closeReleased()
+    const toClose = []
+    await this.serialize(() => {
+      const now = this.now()
+      for (const record of this.records.values()) {
+        if (record.closing || this.heldOrQueued(record)) continue
+        const due = Number.isFinite(record.warmUntil) && record.warmUntil <= now
+        if (record.retireOnRelease || due) this.markClosing(record, toClose)
+      }
       this.schedule()
     })
+    await this.closeMarked(toClose)
   }
 
   reset() {
@@ -494,6 +558,7 @@ export class PageRegistry {
   status() {
     const now = this.now()
     const pages = [...this.records.values()]
+      .filter(record => !record.closing)
       .map(record => publicRecord(record, now, this.queuedCount(record.scopeKey)))
     return {
       registered: pages.length,

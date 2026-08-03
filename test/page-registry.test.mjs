@@ -253,6 +253,43 @@ test('managed pages are closed before the daemon hands a live browser to its suc
   assert.equal(registry.status().registered, 0)
 })
 
+test("a scope's slow tab close no longer blocks an unrelated scope's claim", async () => {
+  let releaseClose
+  const closeGate = new Promise(resolve => { releaseClose = resolve })
+  const closed = []
+  let firstClose = true
+  const chrome = {
+    async closePageTarget(targetId) {
+      closed.push(targetId)
+      if (firstClose) {
+        firstClose = false
+        await closeGate // hang scope A's retire close until the test lets it finish
+      }
+      return true
+    }
+  }
+  // maxUses: 1 makes the registered page expired on first use, so its release retires it.
+  const registry = new PageRegistry({ chrome, maxUses: 1, ...manualTimers() })
+
+  await registry.register(lease(1, 'app:scope-A'), { targetId: 'target-A' })
+  const releaseA = registry.releaseLease('lease-1') // marks target-A closing, then awaits the hanging close
+
+  // Scope B is independent; its claim must resolve while A's close is still outstanding.
+  const claimB = await registry.claimLease(lease(2, 'app:scope-B'))
+  assert.equal(claimB.busy, false, "B's claim runs while A's tab close is stuck")
+  assert.equal(claimB.page, null)
+
+  let aSettled = false
+  void releaseA.then(() => { aSettled = true })
+  await Promise.resolve()
+  assert.equal(aSettled, false, "A's own release still waits on its own tab close")
+  assert.deepEqual(closed, ['target-A'], 'the close was issued outside the lock')
+
+  releaseClose()
+  await releaseA
+  assert.equal(registry.status().registered, 0, 'the retired page is finalized once the close returns')
+})
+
 test('unregistered manual pages are never inspected or closed', async () => {
   const chrome = new FakeChrome()
   chrome.targets.add('manual-user-page')
